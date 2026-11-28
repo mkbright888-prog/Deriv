@@ -44,6 +44,7 @@ class ConsensusResult:
     tally: Dict[str, Any] = field(default_factory=dict)
     judge: Optional[AgentDecision] = None
     trade: Optional[Dict[str, Any]] = None  # synthesized order spec if approved
+    threshold: float = 0.0                   # agreement required this cycle
 
     def headline(self) -> str:
         if self.approved:
@@ -58,6 +59,12 @@ class ConsensusEngine:
     def __init__(self, judge: Optional[SupremeConsensusJudge] = None) -> None:
         self.cfg = settings.consensus
         self.judge = judge
+        self.threshold_override: Optional[float] = None   # set by Autopilot
+
+    @property
+    def threshold(self) -> float:
+        return (self.threshold_override if self.threshold_override is not None
+                else self.cfg.analytical_confidence_threshold)
 
     # ── deterministic aggregation (no LLM) ───────────────────────────────────
     def evaluate(self, decisions: List[AgentDecision]) -> ConsensusResult:
@@ -85,13 +92,13 @@ class ConsensusEngine:
 
         # 3) Weighted confidence threshold.
         weighted = tally["weighted_confidence"]
-        if weighted < self.cfg.analytical_confidence_threshold:
+        if weighted < self.threshold:
             reasons.append(
                 f"weighted confidence {weighted:.1f}% < "
-                f"{self.cfg.analytical_confidence_threshold:.0f}% threshold")
+                f"{self.threshold:.0f}% threshold")
             return ConsensusResult(
                 approved=False, weighted_confidence=weighted,
-                reasons=reasons, tally=tally)
+                reasons=reasons, tally=tally, threshold=self.threshold)
 
         # 4) Direction coherence (clear plurality among approvers).
         direction, coherent = self._dominant_direction(decisions)
@@ -116,6 +123,7 @@ class ConsensusEngine:
         consult the Supreme Consensus Judge, then synthesize the concrete order.
         """
         result = self.evaluate(ctx.prior_decisions)
+        result.threshold = self.threshold
         if not result.approved:
             return result
 

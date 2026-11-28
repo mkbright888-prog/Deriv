@@ -110,7 +110,17 @@ class SupremeConsensusJudge(BaseTradingAgent):
             "Apply the rules and return the final decision. If any blocking veto is "
             "present, approval MUST be false. Otherwise approve only on strong, "
             "coherent analytical agreement."
+            + self._autopilot_note(ctx)
         )
+
+    def _autopilot_note(self, ctx: MarketContext) -> str:
+        if not settings.autopilot:
+            return ""
+        ex = ctx.extra or {}
+        return ("\nAUTOPILOT: the required agreement right now is "
+                f"{ex.get('threshold_reason', '')}. The bot's real results: "
+                f"{self._fmt(ex.get('performance', {}))}. Reject setups that resemble "
+                "recent losers; favour what has actually been profitable.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -326,7 +336,7 @@ def _synthesize_trade(ctx: MarketContext) -> Optional[Dict[str, Any]]:
     overrides: Dict[str, Any] = {}
     for d in backers:
         for k in ("duration", "duration_unit", "barrier", "digit", "multiplier",
-                  "growth_rate", "limit_order"):
+                  "growth_rate", "limit_order", "take_profit_pct", "stop_loss_pct"):
             if k in d.extra:
                 overrides[k] = d.extra[k]
 

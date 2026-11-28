@@ -33,6 +33,8 @@ from agents.base_agent import BaseTradingAgent
 from agents.registry import Swarm, build_swarm
 from agents.schemas import AgentDecision, MarketContext
 from quant import indicators as ind
+from engine.autopilot import (PerformanceMemory, adaptive_threshold, clamp_params,
+                              native_limit_order, offer_for)
 from engine.consensus import ConsensusEngine, ConsensusResult
 from engine.execution import ExecutionManager
 
@@ -86,6 +88,9 @@ class TradingLoop:
         self.swarm = swarm or build_swarm(router)
         self.consensus = ConsensusEngine(judge=self.swarm.judge)
         self.execution = ExecutionManager(deriv, self.swarm.sniper)
+        self.memory = PerformanceMemory()          # controller attaches the store
+        self.execution.on_close = self.memory.record
+        self.autopilot_status: Dict[str, Any] = {}
         self._cli_focus = focus_override           # --symbol beats the panel setting
         self.on_update = on_update
         self.started_at = time.time()
@@ -105,8 +110,15 @@ class TradingLoop:
 
     @property
     def focus_override(self) -> Optional[str]:
-        """Live: CLI --symbol, else the (dashboard-editable) FOCUS_SYMBOL."""
-        return self._cli_focus or settings.focus_symbol or None
+        """
+        Live: CLI --symbol beats everything. With Autopilot on, the scanner
+        agents choose the market; otherwise the FOCUS_SYMBOL setting applies.
+        """
+        if self._cli_focus:
+            return self._cli_focus
+        if settings.autopilot:
+            return None
+        return settings.focus_symbol or None
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -227,12 +239,31 @@ class TradingLoop:
         self._publish("data")
         await self._load_market_data(ctx, ctx.focus_symbol)
 
+        # Autopilot: share the bot's track record and set today's selectivity.
+        ctx.extra["performance"] = self.memory.brief(ctx.focus_symbol)
+        if settings.autopilot:
+            thr, why = adaptive_threshold(self.memory)
+            self.consensus.threshold_override = thr
+            ctx.extra["threshold_reason"] = why
+        else:
+            self.consensus.threshold_override = None
+            why = (f"{settings.consensus.analytical_confidence_threshold:.0f}% "
+                   "(fixed setting)")
+        self.autopilot_status = {"on": settings.autopilot,
+                                 "threshold": self.consensus.threshold,
+                                 "threshold_reason": why,
+                                 "recent": self.memory.recent(20),
+                                 "market": ctx.focus_symbol,
+                                 "market_by": ("agents" if settings.autopilot and
+                                               not self._cli_focus else "you")}
+
         # 5) Analytical squads 2 then 3 (strategists 10–13).
         self._publish("analyse")
         await self._run_agents(self.swarm.by_squad(2), ctx)
         strat_analytical = [a for a in self.swarm.by_squad(3)
                             if a.agent_id != "payout_iv_optimizer"]
         await self._run_agents(strat_analytical, ctx)
+        self._apply_agent_parameters(ctx)
 
         # 6) Price the leading contract so payout/risk have a real proposal.
         self._publish("price")
@@ -266,6 +297,14 @@ class TradingLoop:
         quotes = ctx.ticks.get(result.trade["symbol"]) or []
         if quotes:
             result.trade["spot"] = quotes[-1]
+        if settings.autopilot:
+            lo = native_limit_order(result.trade["contract_type"],
+                                    float(result.trade["stake"]),
+                                    result.trade.get("overrides") or {})
+            if lo:
+                result.trade.setdefault("overrides", {})["limit_order"] = lo
+            self.autopilot_status["last_trade_params"] = {
+                k: v for k, v in (result.trade.get("overrides") or {}).items()}
         pos = await self.execution.execute(result.trade)
         if pos is None:
             self.state.last_action = f"APPROVED but execution failed ({result.direction})"
@@ -337,6 +376,25 @@ class TradingLoop:
         self.state.llm_health = ctx.llm_health
         self.state.balance = ctx.account_balance
         self.state.currency = ctx.currency
+
+    def _apply_agent_parameters(self, ctx: MarketContext) -> None:
+        """
+        Autopilot: take each strategist's chosen parameters, force them inside
+        what Deriv offers for that contract, and use them for the trade.
+        """
+        if not settings.autopilot:
+            return
+        offers = ctx.focus_contracts()
+        for d in ctx.prior_decisions:
+            raw = (d.extra or {}).get("parameters")
+            if d.squad != 3 or not d.recommended_contract or not isinstance(raw, dict):
+                continue
+            ct = d.recommended_contract.upper()
+            clamped, notes = clamp_params(ct, raw, offer_for(offers, ct))
+            d.extra.update(clamped)
+            d.extra["chosen_parameters"] = clamped
+            for n in notes:
+                log.info("Autopilot adjusted %s's %s: %s", d.agent_id, ct, n)
 
     async def _settle_paper_positions(self, ctx: MarketContext) -> None:
         """Close paper contracts whose (simulated) expiry has passed."""
@@ -488,7 +546,8 @@ class TradingLoop:
         for d in decisions:
             if d.squad == 3 and d.recommended_contract.upper() == contract.upper():
                 for k in ("duration", "duration_unit", "barrier", "digit",
-                          "multiplier", "growth_rate"):
+                          "multiplier", "growth_rate", "take_profit_pct",
+                          "stop_loss_pct"):
                     if k in d.extra:
                         o[k] = d.extra[k]
         return o

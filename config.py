@@ -290,6 +290,10 @@ class Settings:
     # Pin the bot to one symbol (skips the 4 scanner LLM calls). Empty = auto-scan.
     focus_symbol: str = _env("FOCUS_SYMBOL", "")
 
+    # Autopilot: agents decide market, contract parameters, exits, selectivity
+    # and payout acceptance (adapting to results). Guardrails stay with you.
+    autopilot: bool = _env("AUTOPILOT", "on").lower() in ("on", "1", "true", "yes")
+
     # Paper trading starts from this virtual balance when no real account is
     # connected (public market-data mode).
     paper_balance: float = _env_float("PAPER_BALANCE", 10000.0)

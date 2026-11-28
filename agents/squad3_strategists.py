@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Set
 
 from config import TaskClass, settings
 from agents.base_agent import BaseTradingAgent
-from agents.schemas import AgentDecision, MarketContext
+from agents.schemas import STRATEGIST_SCHEMA, AgentDecision, MarketContext
 
 
 def _available_contract_types(ctx: MarketContext) -> Set[str]:
@@ -48,14 +48,43 @@ class _StrategistBase(BaseTradingAgent):
     task_class = TaskClass.HEAVY_REASON
     temperature = 0.2
     max_tokens = 800
+    decision_schema = STRATEGIST_SCHEMA
+    contract_prefixes: tuple = ()          # which contract types this agent prices
 
     def _focus(self, ctx: MarketContext) -> str:
         if not ctx.focus_symbol:
             raise ValueError("no focus_symbol set")
         return ctx.focus_symbol
 
+    def prompt_suffix(self, ctx: MarketContext) -> str:
+        if not settings.autopilot:
+            return ("\n\nIn `parameters`, propose duration/multiplier/barrier/exits "
+                    "if relevant (the user's fixed defaults may override them).")
+        offers = []
+        for c in (ctx.focus_contracts() or {}).get("available", []) or []:
+            ct = str(c.get("contract_type", "")).upper()
+            if any(ct.startswith(px) for px in self.contract_prefixes):
+                offers.append({k: c.get(k) for k in (
+                    "contract_type", "min_contract_duration", "max_contract_duration",
+                    "multiplier_range", "growth_rate_range", "last_digit_range",
+                    "barrier", "barriers") if c.get(k) not in (None, [], "")})
+        perf = (ctx.extra or {}).get("performance") or {}
+        return (
+            "\n\nAUTOPILOT IS ON — you choose the trade's exact parameters to "
+            "maximise expected profit, not just the direction.\n"
+            f"What Deriv offers for your contracts on this symbol: {self._fmt(offers[:8])}\n"
+            f"This bot's actual results so far (learn from them — favour contracts and "
+            f"settings with positive P/L, avoid repeating losers): {self._fmt(perf)}\n"
+            "Fill `parameters` with concrete values inside Deriv's limits: duration + "
+            "duration_unit sized to the signal's horizon; multiplier sized to "
+            "volatility (lower when ATR is high); growth_rate low in choppy markets; "
+            "take_profit_pct / stop_loss_pct as fractions of stake for a positive "
+            "reward-to-risk. If no parameters give a positive edge, approval=false."
+        )
+
 
 class MultipliersStrategist(_StrategistBase):
+    contract_prefixes = ("MULT",)
     agent_id = "multipliers_strategist"
     name = "Multipliers Strategist"
 
@@ -88,6 +117,7 @@ class MultipliersStrategist(_StrategistBase):
 
 
 class DigitalOptionsStrategist(_StrategistBase):
+    contract_prefixes = ("CALL", "PUT", "ONETOUCH", "NOTOUCH", "HIGHER", "LOWER")
     agent_id = "digital_options_strategist"
     name = "Digital Options Strategist"
 
@@ -115,6 +145,7 @@ class DigitalOptionsStrategist(_StrategistBase):
 
 
 class DigitsStatisticalSpecialist(_StrategistBase):
+    contract_prefixes = ("DIGIT",)
     agent_id = "digits_statistical_specialist"
     name = "Digits & Statistical Specialist"
 
@@ -149,6 +180,7 @@ class DigitsStatisticalSpecialist(_StrategistBase):
 
 
 class AccumulatorsTurbosStrategist(_StrategistBase):
+    contract_prefixes = ("ACCU", "TURBOS")
     agent_id = "accumulators_turbos_strategist"
     name = "Accumulators & Turbos Strategist"
 
@@ -193,6 +225,8 @@ class PayoutIVOptimizer(_StrategistBase):
         """
         min_ratio = settings.risk.min_payout_ratio
         proposals = ctx.proposals or {}
+        if settings.autopilot and proposals:
+            return self._expected_value_check(ctx, proposals)
         if not proposals:
             return AgentDecision.abstain(
                 self.agent_id, "no live proposal to price-check",
@@ -229,6 +263,39 @@ class PayoutIVOptimizer(_StrategistBase):
             extra={"best_ratio": round(best_ratio, 4), "min_ratio": min_ratio,
                    "contract": best_key},
         )
+
+
+    def _expected_value_check(self, ctx: MarketContext,
+                              proposals: Dict[str, Any]) -> AgentDecision:
+        """Autopilot: approve only if win-probability × payout beats the stake."""
+        from agents.squad4_risk import _consensus_win_prob
+        from engine.autopilot import expected_value_ok
+        p = _consensus_win_prob(ctx)
+        best = None
+        for key, prop in proposals.items():
+            payout = _num(prop.get("payout"))
+            ask = _num(prop.get("ask_price")) or _num(prop.get("display_value"))
+            if payout and ask:
+                ok, ev = expected_value_ok(p, payout, ask)
+                if best is None or ev > best[2]:
+                    best = (key, ok, ev, payout / ask)
+        if best is None:
+            return AgentDecision.abstain(self.agent_id, "proposals missing payout/ask",
+                                         squad=self.squad, name=self.name,
+                                         is_veto=self.is_veto)
+        key, ok, ev, ratio = best
+        est = any(pr.get("estimated") for pr in proposals.values())
+        return AgentDecision(
+            agent_id=self.agent_id, name=self.name, squad=self.squad,
+            is_veto=self.is_veto, approval=ok,
+            confidence=max(0.0, min(100.0, 50.0 + ev * 250.0)),
+            recommended_asset=ctx.focus_symbol or "", recommended_contract=str(key),
+            reasoning=(f"Autopilot EV: win prob {p:.0%} × payout {ratio:.2f}x → expected "
+                       f"{ev:+.1%} per stake on '{key}' → "
+                       f"{'ACCEPT' if ok else 'VETO (negative edge)'}"
+                       + (" (payout estimated)" if est else "") + "."),
+            extra={"expected_value": ev, "win_prob": round(p, 4),
+                   "payout_ratio": round(ratio, 4), "contract": key})
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────

@@ -291,7 +291,7 @@ class Dashboard:
                 "approved": c.approved, "headline": c.headline(),
                 "direction": c.direction,
                 "weighted": _round(c.weighted_confidence, 1),
-                "threshold": settings.consensus.analytical_confidence_threshold,
+                "threshold": c.threshold or settings.consensus.analytical_confidence_threshold,
                 "vetoes": c.active_vetoes, "reasons": c.reasons[-4:],
                 "tally": c.tally, "trade": c.trade,
             }
@@ -320,6 +320,7 @@ class Dashboard:
             "llm": st.llm_health,
             "logs": list(self.logs.lines)[-60:],
             "control": self.ctl.status() if self.ctl else None,
+            "autopilot": getattr(lp, "autopilot_status", {}) or {"on": settings.autopilot},
             "models": getattr(lp.router, "models_in_use", lambda: {})(),
         }
 

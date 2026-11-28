@@ -40,6 +40,8 @@ class BaseTradingAgent(ABC):
     task_class: TaskClass = TaskClass.FAST_MICRO
     is_veto: bool = False
 
+    decision_schema: Dict[str, Any] = DECISION_SCHEMA
+
     # LLM sampling defaults (subclasses may override)
     temperature: float = 0.2
     max_tokens: int = 700
@@ -54,6 +56,10 @@ class BaseTradingAgent(ABC):
     def build_user_prompt(self, ctx: MarketContext) -> str:  # pragma: no cover
         raise NotImplementedError
 
+    def prompt_suffix(self, ctx: MarketContext) -> str:
+        """Extra context appended to the user prompt (e.g. Autopilot data)."""
+        return ""
+
     # ── main entry point ─────────────────────────────────────────────────────
     async def analyze(self, ctx: MarketContext) -> AgentDecision:
         """
@@ -63,7 +69,7 @@ class BaseTradingAgent(ABC):
         started = time.perf_counter()
         try:
             system = self.system_prompt()
-            user = self.build_user_prompt(ctx)
+            user = self.build_user_prompt(ctx) + self.prompt_suffix(ctx)
         except Exception as exc:  # prompt construction blew up (bad/missing data)
             return self._abstain(f"prompt build failed: {exc}")
 
@@ -72,7 +78,7 @@ class BaseTradingAgent(ABC):
                 task=self.task_class,
                 system=system,
                 user=user,
-                schema_hint=DECISION_SCHEMA,
+                schema_hint=self.decision_schema,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
@@ -101,6 +107,11 @@ class BaseTradingAgent(ABC):
             confidence = min(confidence, 40.0)
             reasoning = "(model gave no reasoning)"
 
+        extra: Dict[str, Any] = {}
+        params = data.get("parameters")
+        if isinstance(params, dict):
+            extra["parameters"] = {k: v for k, v in params.items()
+                                   if isinstance(k, str) and len(k) < 40}
         return AgentDecision(
             agent_id=self.agent_id,
             approval=approval,
@@ -111,6 +122,7 @@ class BaseTradingAgent(ABC):
             squad=self.squad,
             name=self.name,
             is_veto=self.is_veto,
+            extra=extra,
         )
 
     def _abstain(self, reason: str) -> AgentDecision:

@@ -84,6 +84,11 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
 .savebar{position:sticky;bottom:0;background:var(--bg);padding:10px 0;margin-top:10px}
 .modebox{display:grid;gap:8px}
 .big{font-size:20px;font-weight:700}
+.agentnote{font-size:12px;color:var(--accent);margin-top:4px;display:none}
+.field.byagents .agentnote{display:block}
+.field.byagents input,.field.byagents select{opacity:.45}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin-top:6px}
+.kv span:nth-child(odd){color:var(--muted)}
 </style></head>
 <body><div class="wrap">
 <div id="banner" class="banner"></div>
@@ -112,6 +117,9 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
   <div class="small" id="wtxt"></div>
   <ul class="reasons" id="reasons"></ul>
   <div class="small" style="margin-top:8px" id="last"></div>
+</section>
+<section class="card" id="apCard"><h2>🤖 Autopilot <span id="apState" class="pill"></span></h2>
+  <div class="kv" id="apKv"></div>
 </section>
 <div class="two">
 <section class="card"><h2>20-agent vote board</h2><div id="votes" class="empty">No votes yet.</div></section>
@@ -282,7 +290,20 @@ function render(d){
   const lg=$('log'),atBottom=lg.scrollHeight-lg.scrollTop-lg.clientHeight<30;
   lg.replaceChildren(...d.logs.map(l=>{const s=el('div',l.level);s.textContent=new Date(l.t*1000).toLocaleTimeString()+'  '+l.msg;return s}));
   if(atBottom)lg.scrollTop=lg.scrollHeight;
+  renderAutopilot(d.autopilot||{});
   if(d.control){ctl=d.control;if(tab==='account')renderControl()}
+}
+function renderAutopilot(a){
+  const st=$('apState');st.textContent=a.on?'ON':'OFF';st.className='pill '+(a.on?'paper':'');
+  const r=a.recent||{},kv=[];
+  const add=(k,v)=>kv.push(el('span',null,k),el('span',null,v));
+  add('Market',a.market?`${a.market} — chosen by ${a.market_by||'—'}`:'—');
+  add('Agreement needed',a.threshold_reason||(a.threshold!=null?a.threshold+'%':'—'));
+  add('Track record',r.trades?`${r.wins}W / ${r.losses}L (${Math.round((r.win_rate||0)*100)}%) · P/L ${signed(r.pnl)} · streak ${r.streak>0?'+':''}${r.streak}`:'No closed trades yet — the agents learn from each one');
+  const p=a.last_trade_params;
+  if(p&&Object.keys(p).length)add('Last trade set-up',Object.entries(p).map(([k,v])=>`${k}=${typeof v==='object'?JSON.stringify(v):v}`).join(', '));
+  add('Your guardrails','risk per trade, daily loss limit, stake limits and max open positions always apply');
+  $('apKv').replaceChildren(...kv);
 }
 async function tick(){
   try{const r=await fetch('api/state',{cache:'no-store',credentials:'same-origin'});
@@ -389,7 +410,7 @@ let cfgOrig={};
 async function loadConfig(){
   const j=await api('api/config').catch(e=>({ok:false,error:e.message}));
   if(!j.ok){$('cfg').textContent=j.error;return}
-  const c=j.config;cfgOrig={};
+  const c=j.config;cfgOrig={};cfgAutopilot=c.autopilot;
   $('cfgNote').textContent=(c.backend==='postgres'?'Saved to your database — changes survive restarts.':'Saved on this server.')+
     (c.secrets_persist?'':' ⚠ Secrets can\'t be stored (no SECRET_KEY) — keys stay only until restart.');
   const frag=document.createDocumentFragment();
@@ -403,12 +424,21 @@ async function loadConfig(){
         else if(f.kind==='secret'){inp.type='password';inp.placeholder=f.is_set?`set (${f.preview}) — leave blank to keep`:'not set'}
         else{inp.value=f.value??''}}
       inp.id=id;inp.dataset.key=f.key;cfgOrig[f.key]=f.kind==='secret'?'':String(inp.value);
+      if(f.tactical)w.dataset.tactical='1';
+      if(f.key==='autopilot')inp.onchange=()=>applyAutopilotLock(inp.value==='on');
       if(f.unit){const u=el('div','unitwrap');u.append(inp,el('span',null,f.unit));w.appendChild(u)}else w.appendChild(inp);
-      const range=(f.min!=null||f.max!=null)?` (${f.min??''}–${f.max??''})`:'';
+      const range=(f.min!=null&&f.max!=null)?` (${f.min}–${f.max})`:f.min!=null?` (min ${f.min})`:f.max!=null?` (max ${f.max})`:'';
       if(f.help||range)w.appendChild(el('div','help',(f.help||'')+range));
+      if(f.tactical)w.appendChild(el('div','agentnote','🤖 Decided by the agents while Autopilot is on — your value is used when it\'s off.'));
       w.appendChild(el('div','ferr'));card.appendChild(w)});
     frag.appendChild(card)});
   $('cfg').className='';$('cfg').replaceChildren(frag);
+  applyAutopilotLock(cfgAutopilot);
+}
+let cfgAutopilot=false;
+function applyAutopilotLock(on){
+  document.querySelectorAll('#cfg .field[data-tactical]').forEach(f=>{
+    f.classList.toggle('byagents',on);f.querySelectorAll('input,select').forEach(i=>i.disabled=on)});
 }
 $('btnSave').onclick=async()=>{
   const changes={};document.querySelectorAll('#cfg [data-key]').forEach(i=>{if(String(i.value)!==cfgOrig[i.dataset.key])changes[i.dataset.key]=i.value});

@@ -45,6 +45,8 @@ class Controller:
         """Restore saved settings, Deriv login, account and trading mode."""
         try:
             await self.config.load()
+            self.loop.memory.store = self.store
+            await self.loop.memory.load()
             saved = await self.store.get_secret("deriv_credentials")
             creds = DerivCredentials.from_dict(saved) if saved else None
             if creds and not creds.expired:

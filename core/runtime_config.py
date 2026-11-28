@@ -110,6 +110,16 @@ class RuntimeConfig:
         r, c = settings.risk, settings.consensus
         S = settings
 
+        # Autopilot
+        self._add(key="autopilot", section="Autopilot", label="Autopilot",
+                  kind="choice", choices=["on", "off"],
+                  help="ON: the agents choose the market, contract parameters, exits, "
+                       "how picky to be and whether a payout is worth it — adapting to "
+                       "the bot's real results. Your risk limits below always apply. "
+                       "OFF: the fixed values you set here are used.",
+                  getter=lambda: "on" if settings.autopilot else "off",
+                  setter=lambda v: object.__setattr__(settings, "autopilot", v == "on"))
+
         # Trading
         self._add(key="focus_symbol", section="Trading", label="Focus symbol",
                   kind="str", help="Trade only this symbol (e.g. R_75, 1HZ100V). "
@@ -247,9 +257,10 @@ class RuntimeConfig:
         sections: Dict[str, List[Dict[str, Any]]] = {}
         for f in self.fields.values():
             val = f.getter()
+            from engine.autopilot import TACTICAL_KEYS
             entry = {"key": f.key, "label": f.label, "kind": f.kind, "help": f.help,
                      "min": f.min, "max": f.max, "unit": f.unit,
-                     "choices": f.choices}
+                     "choices": f.choices, "tactical": f.key in TACTICAL_KEYS}
             if f.secret:
                 real = bool(val) and not str(val).lower().startswith(
                     ("your_", "gsk_your", "nvapi-your"))
@@ -261,6 +272,7 @@ class RuntimeConfig:
                 entry["value"] = val
             sections.setdefault(f.section, []).append(entry)
         return {"sections": [{"name": k, "fields": v} for k, v in sections.items()],
+                "autopilot": settings.autopilot,
                 "secrets_persist": self.store.can_store_secrets,
                 "backend": self.store.backend}
 

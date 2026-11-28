@@ -29,6 +29,18 @@ DECISION_SCHEMA: Dict[str, str] = {
 }
 
 
+# Contract strategists (Squad 3) additionally choose the trade's parameters.
+STRATEGIST_SCHEMA: Dict[str, str] = {
+    **DECISION_SCHEMA,
+    "parameters": ("object — the exact trade you'd place: {duration: integer, "
+                   "duration_unit: 't'|'s'|'m'|'h'|'d', multiplier: number (MULTUP/"
+                   "MULTDOWN), growth_rate: 0.01-0.05 (ACCU), barrier: digit 0-9 for "
+                   "DIGIT* or offset like '+1.5' for touch/higher/lower, "
+                   "take_profit_pct: fraction of stake (0.6 = +60%), stop_loss_pct: "
+                   "fraction of stake (0.5 = -50%)}. Omit keys that don't apply."),
+}
+
+
 @dataclass
 class AgentDecision:
     """A single agent's structured verdict for one decision cycle."""

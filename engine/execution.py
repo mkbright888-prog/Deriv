@@ -160,6 +160,7 @@ class ExecutionManager:
         self.positions: Dict[str, Position] = {}
         self.closed: List[Position] = []
         self._monitors: Dict[str, asyncio.Task] = {}
+        self.on_close = None                     # async callback(pos) — Autopilot memory
         self.realized_pnl: float = 0.0           # paper + live
         self.realized_paper: float = 0.0
         self.realized_live: float = 0.0
@@ -299,6 +300,11 @@ class ExecutionManager:
             self.realized_paper += profit
         else:
             self.realized_live += profit
+        if self.on_close is not None:
+            try:
+                await self.on_close(pos)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("on_close hook failed: %s", exc)
         self.closed.append(pos)
         self.positions.pop(pos.contract_id, None)
         log.info("%s CLOSED %s %s profit=%.2f (%s). Realized P/L=%.2f",
