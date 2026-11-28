@@ -100,9 +100,33 @@ class DerivConfig:
     reconnect_base_delay_s: float = 1.0    # exponential backoff base
     reconnect_max_delay_s: float = 30.0
 
+    # Some networks/edges (Cloudflare) reject bot-looking WebSocket clients with
+    # HTTP 520/403. Presenting a browser User-Agent + Origin avoids that. The
+    # alternate hosts are tried in order if the primary endpoint fails.
+    ws_user_agent: str = _env(
+        "DERIV_WS_USER_AGENT",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+    ws_origin: str = _env("DERIV_WS_ORIGIN", "https://app.deriv.com")
+
     @property
     def url(self) -> str:
         return f"{self.endpoint}?app_id={self.app_id}"
+
+    @property
+    def endpoints(self) -> tuple[str, ...]:
+        """Primary endpoint first, then known alternates (de-duplicated)."""
+        alternates = (
+            self.endpoint,
+            "wss://ws.derivws.com/websockets/v3",
+            "wss://ws.binaryws.com/websockets/v3",
+            "wss://frontend.binaryws.com/websockets/v3",
+        )
+        seen: list[str] = []
+        for ep in alternates:
+            if ep and ep not in seen:
+                seen.append(ep)
+        return tuple(seen)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

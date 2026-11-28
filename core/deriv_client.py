@@ -177,17 +177,55 @@ class DerivClient:
             await self._open_socket()
 
     async def _open_socket(self) -> None:
-        log.info("Connecting to %s", self.url)
-        self._ws = await websockets.connect(
-            self.url,
-            ping_interval=None,        # we run our own app-level ping
-            max_size=4 * 1024 * 1024,  # 4 MB frames (large active_symbols payloads)
-            open_timeout=15,
-        )
+        # Browser-like headers so Cloudflare doesn't reject us as a bot (HTTP 520).
+        headers = {
+            "User-Agent": self._cfg.ws_user_agent,
+            "Origin": self._cfg.ws_origin,
+        }
+        # Try the configured endpoint first, then known alternates.
+        endpoints = self._cfg.endpoints
+        last_exc: Optional[Exception] = None
+        for ep in endpoints:
+            url = f"{ep}?app_id={self.app_id}"
+            try:
+                log.info("Connecting to %s", url)
+                self._ws = await self._ws_connect(url, headers)
+                self.endpoint = ep            # stick with whichever worked
+                break
+            except Exception as exc:
+                last_exc = exc
+                log.warning("Connect to %s failed: %s: %s",
+                            ep, type(exc).__name__, str(exc)[:120])
+        else:
+            raise DerivConnectionError(
+                f"could not connect to any Deriv endpoint ({len(endpoints)} tried). "
+                f"Last error: {last_exc}")
+
         self._connected_evt.set()
         self._closing = False
 
         # (Re)start background tasks.
+        # (continued below)
+        await self._start_background_tasks()
+
+    async def _ws_connect(self, url: str, headers: Dict[str, str]):
+        """
+        Open one websocket, passing custom headers. The header kwarg was renamed
+        between websockets versions (`extra_headers` → `additional_headers`), so
+        try the modern name first and fall back for older installs.
+        """
+        common = dict(
+            ping_interval=None,            # we run our own app-level ping
+            max_size=4 * 1024 * 1024,      # 4 MB frames (large active_symbols)
+            open_timeout=15,
+        )
+        try:
+            return await websockets.connect(url, additional_headers=headers, **common)
+        except TypeError:
+            # Older websockets (<14) used extra_headers.
+            return await websockets.connect(url, extra_headers=headers, **common)
+
+    async def _start_background_tasks(self) -> None:
         if self._reader_task is None or self._reader_task.done():
             self._reader_task = asyncio.create_task(self._reader_loop(), name="deriv-reader")
         if self._keepalive_task is None or self._keepalive_task.done():
