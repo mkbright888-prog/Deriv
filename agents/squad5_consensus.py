@@ -177,45 +177,20 @@ class ExecutionSniper(BaseTradingAgent):
         `overrides` (from strategist `extra`) can set duration, barrier, multiplier,
         growth_rate, limit_order, etc.
         """
-        o = overrides or {}
-        ct = contract_type.upper()
-        params: Dict[str, Any] = {
-            "contract_type": ct,
-            "symbol": symbol,
-            "amount": round(float(stake), 2),
-            "basis": "stake",
-            "currency": currency,
-        }
-
-        if ct in {"MULTUP", "MULTDOWN"}:
-            params["multiplier"] = int(o.get("multiplier", self.DEFAULT_MULTIPLIER))
-            if "limit_order" in o:
-                params["limit_order"] = o["limit_order"]
-
-        elif ct == "ACCU":
-            params["growth_rate"] = float(o.get("growth_rate", self.DEFAULT_GROWTH_RATE))
-            if "limit_order" in o:
-                params["limit_order"] = o["limit_order"]
-
-        elif ct in {"TURBOSLONG", "TURBOSSHORT"}:
-            if "barrier" in o:
-                params["barrier"] = o["barrier"]
-            params["duration"] = int(o.get("duration", self.DEFAULT_DURATION))
-            params["duration_unit"] = o.get("duration_unit", self.DEFAULT_DURATION_UNIT)
-
-        else:
-            # CALL/PUT, DIGIT*, ONETOUCH/NOTOUCH, HIGHER/LOWER → duration-based
-            params["duration"] = int(o.get("duration", self.DEFAULT_DURATION))
-            params["duration_unit"] = o.get("duration_unit", self.DEFAULT_DURATION_UNIT)
-            if ct.startswith("DIGIT") and ct not in {"DIGITEVEN", "DIGITODD"}:
-                # Matches/Differs/Over/Under need a target digit barrier.
-                params["barrier"] = str(o.get("barrier", o.get("digit", 5)))
-            elif ct in {"ONETOUCH", "NOTOUCH"} and "barrier" in o:
-                params["barrier"] = o["barrier"]
-            elif ct in {"HIGHER", "LOWER"} and "barrier" in o:
-                params["barrier"] = o["barrier"]
-
-        return params
+        from core.contracts import CATALOGUE, build_proposal
+        o = dict(overrides or {})
+        spec = CATALOGUE.get(contract_type.upper())
+        # Lenient defaults for strategists that named a contract but not every
+        # detail (the catalogue validates the rest and raises ContractError).
+        if spec is not None and spec.barrier == "digit" and \
+                o.get("barrier", o.get("digit", o.get("prediction"))) is None:
+            o["barrier"] = 5
+        return build_proposal(
+            contract_type, symbol, stake, currency, o,
+            default_duration=int(self.DEFAULT_DURATION),
+            default_unit=str(self.DEFAULT_DURATION_UNIT),
+            default_multiplier=int(self.DEFAULT_MULTIPLIER),
+            default_growth_rate=float(self.DEFAULT_GROWTH_RATE))
 
     def build_buy(self, proposal_id: str, price: float) -> Dict[str, Any]:
         """The `buy` request payload (price = max we'll pay = the quoted ask)."""

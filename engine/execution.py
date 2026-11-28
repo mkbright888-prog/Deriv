@@ -185,8 +185,13 @@ class ExecutionManager:
         currency = trade.get("currency", self.deriv.currency)
         overrides = trade.get("overrides", {})
 
-        params = self.sniper.build_proposal_params(
-            symbol, contract_type, stake, currency, overrides=overrides)
+        from core.contracts import ContractError
+        try:
+            params = self.sniper.build_proposal_params(
+                symbol, contract_type, stake, currency, overrides=overrides)
+        except ContractError as exc:
+            log.warning("Skipped %s on %s: %s", contract_type, symbol, exc)
+            return None
 
         paper = settings.trading_mode is TradingMode.PAPER
         estimated = False

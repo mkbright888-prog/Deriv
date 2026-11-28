@@ -495,9 +495,14 @@ class TradingLoop:
         if not leading or not ctx.focus_symbol:
             return
         provisional_stake = max(settings.risk.min_stake, 1.0)
-        params = self.swarm.sniper.build_proposal_params(
-            ctx.focus_symbol, leading, provisional_stake, ctx.currency,
-            overrides=self._leading_overrides(ctx.prior_decisions, leading))
+        from core.contracts import ContractError
+        try:
+            params = self.swarm.sniper.build_proposal_params(
+                ctx.focus_symbol, leading, provisional_stake, ctx.currency,
+                overrides=self._leading_overrides(ctx.prior_decisions, leading))
+        except ContractError as exc:
+            log.info("Can't price %s yet: %s", leading, exc)
+            return
         try:
             proposal = await self.deriv.proposal(params)
             if proposal and proposal.get("id"):

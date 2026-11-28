@@ -101,3 +101,15 @@ def build_swarm(router: LLMRouter) -> Swarm:
         log.warning("Expected 20 agents, built %d", len(agents))
     log.info("Built swarm of %d agents.", len(agents))
     return Swarm(all=agents)
+
+
+def build_full_swarm(router: LLMRouter) -> Swarm:
+    """All 40 agents: the original 20 plus the veterans (Squads 6–9)."""
+    from agents.veterans.squads import build_veterans
+    agents = [cls(router) for cls in ALL_AGENT_CLASSES] + build_veterans(router)
+    ids = [a.agent_id for a in agents]
+    if len(set(ids)) != len(ids):
+        dupes = {i for i in ids if ids.count(i) > 1}
+        raise RuntimeError(f"duplicate agent ids in registry: {dupes}")
+    log.info("Built full swarm of %d agents.", len(agents))
+    return Swarm(all=agents)

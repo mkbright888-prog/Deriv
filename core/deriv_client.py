@@ -715,6 +715,36 @@ class DerivClient:
         resp = await self.send(payload)
         return resp.get("proposal", {})
 
+    async def quote_many(self, symbol: str, candidates: List[Dict[str, Any]],
+                         stake: float = 1.0, concurrency: int = 6) -> List[Dict[str, Any]]:
+        """
+        Price several candidate contracts at once (payout probe for the EV
+        tables). Each candidate: {"contract_type": ..., "params": {...}}.
+        Returns one row per candidate with payout ratio or the reason it failed.
+        """
+        from core.contracts import ContractError, build_proposal
+        sem = asyncio.Semaphore(concurrency)
+
+        async def one(c: Dict[str, Any]) -> Dict[str, Any]:
+            ct = str(c.get("contract_type", "")).upper()
+            row: Dict[str, Any] = {"contract_type": ct, "params": c.get("params") or {}}
+            try:
+                payload = build_proposal(ct, symbol, stake, self.currency, c.get("params"))
+            except ContractError as exc:
+                return {**row, "ok": False, "error": str(exc)}
+            async with sem:
+                try:
+                    prop = await self.proposal(payload)
+                except Exception as exc:  # noqa: BLE001
+                    return {**row, "ok": False, "error": str(exc)[:160]}
+            ask = float(prop.get("ask_price") or stake)
+            payout = float(prop.get("payout") or 0)
+            return {**row, "ok": bool(payout), "ask_price": ask, "payout": payout,
+                    "payout_ratio": round(payout / ask, 4) if ask else None,
+                    "proposal_id": prop.get("id"), "longcode": prop.get("longcode", "")}
+
+        return list(await asyncio.gather(*[one(c) for c in candidates]))
+
     async def buy(
         self, proposal_id: str, price: float, *, subscribe_contract: bool = False
     ):
