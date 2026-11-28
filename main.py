@@ -1,0 +1,131 @@
+"""
+main.py  —  Deriv Multi-Agent Trading Swarm entrypoint
+──────────────────────────────────────────────────────
+Wires the Deriv client, LLM router, 20-agent swarm, consensus engine, execution
+manager and live dashboard into one runnable system.
+
+Usage
+─────
+    python main.py                      # paper mode, auto-scan, live dashboard
+    python main.py --symbol R_75        # force a focus symbol (skips scanners)
+    python main.py --cycles 3           # run 3 cycles then exit
+    python main.py --no-dashboard       # plain logging (good for servers/CI)
+    python main.py --mode live          # REAL orders (requires a funded token)
+
+Safety: defaults to paper mode. Live mode refuses to start without a Deriv token
+and prints a confirmation banner. Ctrl-C stops the loop gracefully.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import signal
+import sys
+
+from config import TradingMode, settings
+from core.deriv_client import DerivClient
+from core.llm_router import LLMRouter
+from engine.loop import TradingLoop
+from utils.logger import get_logger
+
+log = get_logger(__name__)
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Deriv Multi-Agent Trading Swarm")
+    p.add_argument("--mode", choices=["paper", "live"], default=None,
+                   help="override TRADING_MODE (default: from .env, else paper)")
+    p.add_argument("--symbol", default=None,
+                   help="force focus symbol (e.g. R_75); skips Squad-1 scanners")
+    p.add_argument("--cycles", type=int, default=0,
+                   help="run N cycles then exit (0 = run until Ctrl-C)")
+    p.add_argument("--no-dashboard", action="store_true",
+                   help="disable the Rich dashboard; log to stderr instead")
+    p.add_argument("--interval", type=float, default=None,
+                   help="override scan interval (seconds)")
+    return p.parse_args()
+
+
+def _apply_overrides(args: argparse.Namespace) -> None:
+    # config.settings is frozen; override via the process environment before use.
+    import os
+    if args.mode:
+        os.environ["TRADING_MODE"] = args.mode
+    if args.interval:
+        # settings is already built; patch the live object's scan interval.
+        object.__setattr__(settings, "scan_interval_s", args.interval)
+
+
+async def _run(args: argparse.Namespace) -> int:
+    # Validate configuration up front.
+    want_trading = (args.mode == "live") or settings.trading_mode is TradingMode.LIVE
+    issues = settings.validate(require_llm=True, require_trading=want_trading)
+    if issues:
+        for i in issues:
+            log.error("Config problem: %s", i)
+        if want_trading:
+            log.error("Refusing to start in LIVE mode with configuration problems.")
+            return 2
+        log.warning("Continuing despite config warnings (paper/analysis mode).")
+
+    if settings.trading_mode is TradingMode.LIVE:
+        log.warning("⚠  LIVE MODE — real orders will be placed on account %s.",
+                    "***" )
+
+    router = LLMRouter()
+    deriv = DerivClient()
+    loop = TradingLoop(deriv, router, focus_override=args.symbol)
+
+    # Optional cycle cap.
+    if args.cycles > 0:
+        async def _cap():
+            while loop.state.cycle < args.cycles:
+                await asyncio.sleep(0.2)
+            await loop.stop()
+        asyncio.create_task(_cap())
+
+    # Signal handling for graceful shutdown.
+    stop_requested = asyncio.Event()
+
+    def _request_stop(*_):
+        stop_requested.set()
+        asyncio.get_event_loop().call_soon_threadsafe(
+            lambda: asyncio.ensure_future(loop.stop()))
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                asyncio.get_running_loop().add_signal_handler(sig, _request_stop)
+            except (NotImplementedError, RuntimeError):
+                pass  # Windows / no event loop signal support
+
+        if args.no_dashboard:
+            await loop.start()
+        else:
+            from engine.dashboard import Dashboard
+            dash = Dashboard(loop.state)
+            await asyncio.gather(loop.start(), dash.refresh())
+    finally:
+        await loop.stop()
+        await deriv.close()
+        await router.aclose()
+
+    # Summary.
+    st = loop.state
+    log.info("Session over: %d cycles, realized P/L=%.2f %s, %d open position(s).",
+             st.cycle, st.realized_pnl, st.currency, len(st.positions))
+    return 0
+
+
+def main() -> None:
+    args = _parse_args()
+    _apply_overrides(args)
+    try:
+        rc = asyncio.run(_run(args))
+    except KeyboardInterrupt:
+        rc = 0
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

@@ -20,7 +20,9 @@ native Deriv WebSocket API. LLM reasoning is load-balanced across **Groq**,
 |------:|-------|:-----:|
 | **1** | Scaffold, config, LLM router, Deriv client | ✅ **done** |
 | **2** | 20 agents + quantitative engine | ✅ **done** |
-| 3 | Consensus engine, execution loop, CLI dashboard | ⏳ next |
+| **3** | Consensus engine, execution loop, CLI dashboard | ✅ **done** |
+
+The system is now **runnable end-to-end** (`python main.py`).
 
 ---
 
@@ -57,12 +59,13 @@ Deriv/
 ├── tests/
 │   └── test_swarm_offline.py # ✅ 36-check offline swarm smoke test (no keys)
 │
-├── engine/                   # ⏳ Phase 3
-│   ├── consensus.py          #    weighted vote + veto logic
-│   ├── execution.py          #    sniper + lifecycle manager
-│   └── loop.py               #    the main scan→analyse→vote→trade loop
+├── engine/                   # ✅ Phase 3
+│   ├── consensus.py          # ✅ veto → quorum → 85% → coherence → judge
+│   ├── execution.py          # ✅ proposal→buy→lifecycle manager (paper/live)
+│   ├── loop.py               # ✅ main scan→analyse→price→defend→decide→trade loop
+│   └── dashboard.py          # ✅ Rich live dashboard (vote board, consensus, P/L)
 │
-├── main.py                   # ⏳ Phase 3 — entrypoint + Rich CLI dashboard
+├── main.py                   # ✅ entrypoint + CLI args + signal handling
 └── logs/
 ```
 
@@ -84,12 +87,25 @@ python -m core.deriv_client      # connects, lists markets, streams 5 live R_75 
 python -m core.llm_router        # one JSON decision through the router (needs ≥1 LLM key)
 ```
 
-### Verify Phase 2 (no keys needed)
+### Verify Phase 2 & 3 (no keys needed)
 
 ```bash
-python -m quant.indicators       # indicator snapshot on a synthetic series
-python -m tests.test_swarm_offline   # builds all 20 agents, runs 36 checks with a mock LLM
+python -m quant.indicators        # indicator snapshot on a synthetic series
+python -m tests.test_swarm_offline    # all 20 agents, 36 checks with a mock LLM
+python -m tests.test_loop_offline     # full cycle → paper trade + dashboard render
 ```
+
+### Run the swarm
+
+```bash
+python main.py                    # paper mode, auto-scan, live dashboard
+python main.py --symbol R_75      # force a focus symbol (skips scanners, saves tokens)
+python main.py --cycles 3 --no-dashboard   # 3 cycles, plain logs (servers/CI)
+python main.py --mode live        # REAL orders — requires a funded Deriv token
+```
+
+The dashboard shows the header stats, the live 20-agent vote board, the consensus
+verdict, open positions, LLM/latency health, and a rolling log pane.
 
 ---
 

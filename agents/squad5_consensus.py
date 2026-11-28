@@ -255,18 +255,26 @@ class ExecutionSniper(BaseTradingAgent):
 # ══════════════════════════════════════════════════════════════════════════════
 def _tally(decisions: List[AgentDecision]) -> Dict[str, Any]:
     analytical = [d for d in decisions if d.squad in (1, 2, 3) and not d.is_veto]
-    approvals = [d for d in analytical if d.approval and d.error is None]
+    # Only agents that actually returned a vote count toward the weighting. An
+    # agent that abstained (error set — e.g. a scanner with no symbols in its
+    # remit, or missing data) is NEUTRAL, not a drag on confidence. The quorum
+    # check in the consensus engine separately guards against too-few votes.
+    voting = [d for d in analytical if d.error is None]
+    approvals = [d for d in voting if d.approval]
+    abstained = len(analytical) - len(voting)
     vetoes = [d.agent_id for d in decisions if d.vetoes]
-    weighted = (sum(d.confidence for d in approvals) / len(analytical)
-                if analytical else 0.0)
+    weighted = (sum(d.confidence for d in approvals) / len(voting)
+                if voting else 0.0)
     # Direction consensus among approving analytical agents.
     dirs: Dict[str, int] = {}
     for d in approvals:
         key = (d.recommended_contract or "?").upper()
         dirs[key] = dirs.get(key, 0) + 1
     return {
-        "analytical_total": len(analytical),
+        "analytical_total": len(voting),       # agents that participated
+        "analytical_eligible": len(analytical),
         "analytical_approving": len(approvals),
+        "analytical_abstained": abstained,
         "weighted_confidence": round(weighted, 1),
         "active_vetoes": vetoes,
         "direction_counts": dirs,
@@ -295,8 +303,10 @@ def _synthesize_trade(ctx: MarketContext) -> Optional[Dict[str, Any]]:
     if not symbol:
         return None
 
-    # Pick the contract from approving strategists (squad 3), most-voted wins.
-    strat = [d for d in decisions if d.squad == 3 and d.approval and d.recommended_contract]
+    # Pick the contract from approving strategists (squad 3, excluding the veto
+    # payout optimizer), most-voted wins.
+    strat = [d for d in decisions
+             if d.squad == 3 and not d.is_veto and d.approval and d.recommended_contract]
     if not strat:
         return None
     votes: Dict[str, List[AgentDecision]] = {}

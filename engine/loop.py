@@ -1,0 +1,401 @@
+"""
+engine.loop
+───────────
+The main trading loop — the heartbeat that runs the full workflow each cycle:
+
+    1. Ingest  — refresh balance + latency; (periodically) refresh active_symbols
+    2. Scan    — Squad 1 narrows the market → focus symbol (+ candidates)
+    3. Data    — fetch multi-timeframe candles, ticks, contracts_for; compute
+                 indicator snapshots for the focus symbol
+    4. Analyse — Squad 2 (technical/quant) then Squad 3 strategists (10–13)
+    5. Price   — request a live proposal for the leading contract
+    6. Defend  — Squad 3 payout optimizer (14) + Squad 4 (macro/risk/correlation)
+    7. Decide  — ConsensusEngine (veto → quorum → 85% threshold → coherence → judge)
+    8. Execute — ExecutionManager fires the order and manages its lifecycle
+
+Everything the dashboard shows is published to a `SwarmState` snapshot after each
+phase, so the UI is a pure reader and the loop never blocks on rendering.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from config import TradingMode, settings
+from core.deriv_client import DerivClient
+from core.llm_router import LLMRouter
+from utils.logger import get_logger
+
+from agents.base_agent import BaseTradingAgent
+from agents.registry import Swarm, build_swarm
+from agents.schemas import AgentDecision, MarketContext
+from quant import indicators as ind
+from engine.consensus import ConsensusEngine, ConsensusResult
+from engine.execution import ExecutionManager
+
+log = get_logger(__name__)
+
+# Timeframes fetched each cycle (Deriv granularity seconds).
+TIMEFRAMES = [60, 300, 900, 3600, 14400]
+CANDLE_COUNT = 200
+TICK_COUNT = 500
+
+
+@dataclass
+class SwarmState:
+    """Live snapshot the dashboard reads (updated in place by the loop)."""
+    phase: str = "idle"
+    cycle: int = 0
+    running: bool = False
+    mode: str = settings.trading_mode.value
+    focus_symbol: Optional[str] = None
+    candidates: List[str] = field(default_factory=list)
+    balance: float = 0.0
+    currency: str = "USD"
+    start_balance: float = 0.0
+    daily_pnl: float = 0.0
+    realized_pnl: float = 0.0
+    ping_ms: float = 0.0
+    decisions: List[AgentDecision] = field(default_factory=list)
+    consensus: Optional[ConsensusResult] = None
+    positions: List[Dict[str, Any]] = field(default_factory=list)
+    llm_health: Dict[str, Any] = field(default_factory=dict)
+    last_action: str = ""
+    cycle_started: float = 0.0
+
+    @property
+    def total_pnl(self) -> float:
+        return self.balance - self.start_balance if self.start_balance else self.realized_pnl
+
+
+class TradingLoop:
+    def __init__(
+        self,
+        deriv: DerivClient,
+        router: LLMRouter,
+        swarm: Optional[Swarm] = None,
+        *,
+        focus_override: Optional[str] = None,
+        on_update: Optional[Callable[["SwarmState"], None]] = None,
+    ) -> None:
+        self.deriv = deriv
+        self.router = router
+        self.swarm = swarm or build_swarm(router)
+        self.consensus = ConsensusEngine(judge=self.swarm.judge)
+        self.execution = ExecutionManager(deriv, self.swarm.sniper)
+        self.focus_override = focus_override
+        self.on_update = on_update
+
+        self.state = SwarmState()
+        self._stop = asyncio.Event()
+        self._active_symbols: List[Dict[str, Any]] = []
+        self._symbols_loaded_at = 0.0
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+    async def start(self) -> None:
+        await self.deriv.connect()
+        if self.deriv.api_token:
+            try:
+                auth = await self.deriv.authorize()
+                self.state.balance = float(auth.get("balance") or 0.0)
+                self.state.currency = auth.get("currency", self.state.currency)
+            except Exception as exc:
+                log.warning("Authorization failed (continuing read-only): %s", exc)
+        self.state.start_balance = self.state.balance
+        self.state.mode = settings.trading_mode.value
+        self.state.running = True
+
+        log.info("Trading loop starting in %s mode (focus=%s).",
+                 self.state.mode, self.focus_override or "auto-scan")
+
+        try:
+            while not self._stop.is_set():
+                self.state.cycle += 1
+                self.state.cycle_started = time.time()
+                try:
+                    await self.run_cycle()
+                except Exception as exc:
+                    log.exception("Cycle %d failed: %s", self.state.cycle, exc)
+                    self.state.last_action = f"cycle error: {exc}"
+                self._publish("sleep")
+                await self._sleep(settings.scan_interval_s)
+        finally:
+            self.state.running = False
+            await self.execution.shutdown()
+            log.info("Trading loop stopped after %d cycles.", self.state.cycle)
+
+    async def stop(self) -> None:
+        self._stop.set()
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    # ── one full cycle ───────────────────────────────────────────────────────
+    async def run_cycle(self) -> None:
+        ctx = MarketContext(timestamp=time.time())
+        ctx.currency = self.state.currency
+        self.state.decisions = []
+        self.state.consensus = None
+
+        # 1) Ingest health + account + positions.
+        await self._ingest(ctx)
+        self._publish("ingest")
+
+        # 2) Latency gate FIRST — don't waste LLM calls if we can't execute.
+        health = self.swarm.get("api_health_latency")
+        health_d = await health.analyze(ctx)
+        ctx.prior_decisions.append(health_d)
+        self.state.decisions = list(ctx.prior_decisions)
+        if health_d.vetoes:
+            self.state.last_action = f"skipped: {health_d.reasoning}"
+            self._publish("health-veto")
+            return
+
+        # 3) Scan → focus symbol.
+        self._publish("scan")
+        await self._select_focus(ctx)
+        if not ctx.focus_symbol:
+            self.state.last_action = "no tradeable focus symbol found"
+            self._publish("no-focus")
+            return
+        self.state.focus_symbol = ctx.focus_symbol
+
+        # 4) Market data for the focus symbol.
+        self._publish("data")
+        await self._load_market_data(ctx, ctx.focus_symbol)
+
+        # 5) Analytical squads 2 then 3 (strategists 10–13).
+        self._publish("analyse")
+        await self._run_agents(self.swarm.by_squad(2), ctx)
+        strat_analytical = [a for a in self.swarm.by_squad(3)
+                            if a.agent_id != "payout_iv_optimizer"]
+        await self._run_agents(strat_analytical, ctx)
+
+        # 6) Price the leading contract so payout/risk have a real proposal.
+        self._publish("price")
+        await self._request_proposal(ctx)
+
+        # 7) Defensive squads: payout optimizer (14) + Squad 4.
+        self._publish("defend")
+        await self._run_agents([self.swarm.get("payout_iv_optimizer")], ctx)
+        await self._run_agents(self.swarm.by_squad(4), ctx)
+        self.state.decisions = list(ctx.prior_decisions)
+
+        # 8) Consensus (+ judge).
+        self._publish("consensus")
+        result = await self.consensus.decide(ctx)
+        self.state.consensus = result
+        self.state.decisions = list(ctx.prior_decisions)
+
+        if not result.approved:
+            self.state.last_action = result.headline()
+            self._publish("rejected")
+            return
+
+        # 9) Execute.
+        self._publish("execute")
+        pos = await self.execution.execute(result.trade)
+        if pos is None:
+            self.state.last_action = f"APPROVED but execution failed ({result.direction})"
+        else:
+            self.state.last_action = (
+                f"{'PAPER ' if pos.is_paper else ''}FIRED {pos.contract_type} "
+                f"{pos.symbol} stake={pos.stake:.2f}")
+        self.state.realized_pnl = self.execution.realized_pnl
+        self.state.positions = self.execution.open_position_rows()
+        self._publish("fired")
+
+    # ── phase helpers ────────────────────────────────────────────────────────
+    async def _ingest(self, ctx: MarketContext) -> None:
+        try:
+            ctx.deriv_ping_ms = await self.deriv.ping()
+        except Exception:
+            ctx.deriv_ping_ms = 0.0
+        ctx.llm_health = self.router.health_snapshot()
+
+        if self.deriv.api_token:
+            try:
+                bal = await self.deriv.get_balance()
+                if "balance" in bal:
+                    self.state.balance = float(bal["balance"])
+                    ctx.account_balance = self.state.balance
+                    ctx.currency = bal.get("currency", ctx.currency)
+            except Exception as exc:
+                log.debug("Balance refresh failed: %s", exc)
+        ctx.account_balance = self.state.balance
+
+        # Open positions snapshot (from our own tracker).
+        ctx.open_positions = [
+            {"symbol": p.symbol, "contract_type": p.contract_type,
+             "contract_id": p.contract_id}
+            for p in self.execution.open_positions
+        ]
+        ctx.daily_pnl = self.state.daily_pnl
+
+        # Refresh the symbol universe at most every 5 minutes.
+        if not self._active_symbols or (time.time() - self._symbols_loaded_at) > 300:
+            try:
+                self._active_symbols = await self.deriv.active_symbols("brief")
+                self._symbols_loaded_at = time.time()
+            except Exception as exc:
+                log.warning("active_symbols refresh failed: %s", exc)
+        ctx.active_symbols = self._active_symbols
+
+        # State mirror.
+        self.state.ping_ms = ctx.deriv_ping_ms
+        self.state.llm_health = ctx.llm_health
+        self.state.balance = ctx.account_balance
+        self.state.currency = ctx.currency
+
+    async def _select_focus(self, ctx: MarketContext) -> None:
+        # Explicit override skips the scanner squad (cheaper, deterministic).
+        if self.focus_override:
+            ctx.focus_symbol = self.focus_override
+            ctx.candidate_symbols = [self.focus_override]
+            self.state.candidates = [self.focus_override]
+            return
+
+        await self._run_agents(self.swarm.by_squad(1), ctx)
+        self.state.decisions = list(ctx.prior_decisions)
+
+        open_syms = {s["symbol"] for s in ctx.active_symbols
+                     if s.get("exchange_is_open") == 1}
+        # Tally scanner recommendations weighted by confidence.
+        scores: Dict[str, float] = {}
+        for d in ctx.prior_decisions:
+            if d.squad == 1 and d.approval and d.recommended_asset in open_syms:
+                scores[d.recommended_asset] = scores.get(d.recommended_asset, 0.0) + d.confidence
+        ranked = sorted(scores, key=lambda s: scores[s], reverse=True)
+        ctx.candidate_symbols = ranked[: settings.top_assets_to_analyse]
+
+        if ctx.candidate_symbols:
+            ctx.focus_symbol = ctx.candidate_symbols[0]
+        else:
+            # Fallback: a liquid default synthetic if available, else first open symbol.
+            for pref in ("R_75", "R_100", "R_50"):
+                if pref in open_syms:
+                    ctx.focus_symbol = pref
+                    break
+            else:
+                ctx.focus_symbol = next(iter(open_syms), None)
+            ctx.candidate_symbols = [ctx.focus_symbol] if ctx.focus_symbol else []
+        self.state.candidates = ctx.candidate_symbols
+
+    async def _load_market_data(self, ctx: MarketContext, symbol: str) -> None:
+        # Pip precision for digit math.
+        ctx.pip_decimals[symbol] = _pip_decimals(ctx.active_symbols, symbol)
+
+        # Candles across timeframes (concurrent).
+        async def _fetch_candles(g: int):
+            try:
+                resp = await self.deriv.ticks_history(
+                    symbol, count=CANDLE_COUNT, style="candles", granularity=g)
+                return g, ind.candles_to_frame(resp.get("candles", []))
+            except Exception as exc:
+                log.debug("candles %s/%ds failed: %s", symbol, g, exc)
+                return g, None
+
+        results = await asyncio.gather(*[_fetch_candles(g) for g in TIMEFRAMES])
+        ctx.candles[symbol] = {g: f for g, f in results if f is not None}
+        ctx.indicators[symbol] = {
+            g: ind.summarize(f) for g, f in ctx.candles[symbol].items()
+        }
+
+        # Raw ticks for micro-structure + digit stats.
+        try:
+            resp = await self.deriv.ticks_history(
+                symbol, count=TICK_COUNT, style="ticks")
+            hist = resp.get("history", {})
+            ctx.ticks[symbol] = [float(p) for p in hist.get("prices", [])]
+        except Exception as exc:
+            log.debug("ticks %s failed: %s", symbol, exc)
+            ctx.ticks[symbol] = []
+
+        # Contract catalogue.
+        try:
+            ctx.contracts_for[symbol] = await self.deriv.contracts_for(symbol)
+        except Exception as exc:
+            log.debug("contracts_for %s failed: %s", symbol, exc)
+            ctx.contracts_for[symbol] = {}
+
+    async def _request_proposal(self, ctx: MarketContext) -> None:
+        """Price the leading contract from the strategists so payout/risk can judge."""
+        leading = self._leading_contract(ctx.prior_decisions)
+        if not leading or not ctx.focus_symbol:
+            return
+        provisional_stake = max(settings.risk.min_stake, 1.0)
+        params = self.swarm.sniper.build_proposal_params(
+            ctx.focus_symbol, leading, provisional_stake, ctx.currency,
+            overrides=self._leading_overrides(ctx.prior_decisions, leading))
+        try:
+            proposal = await self.deriv.proposal(params)
+            if proposal and proposal.get("id"):
+                ctx.proposals[leading] = proposal
+        except Exception as exc:
+            log.debug("proposal for %s %s failed: %s", ctx.focus_symbol, leading, exc)
+
+    async def _run_agents(self, agents: List[BaseTradingAgent],
+                          ctx: MarketContext) -> List[AgentDecision]:
+        agents = [a for a in agents if a is not None]
+        results = await asyncio.gather(*[a.analyze(ctx) for a in agents])
+        ctx.prior_decisions.extend(results)
+        self.state.decisions = list(ctx.prior_decisions)
+        if self.on_update:
+            self._publish(self.state.phase)
+        return results
+
+    # ── small helpers ────────────────────────────────────────────────────────
+    @staticmethod
+    def _leading_contract(decisions: List[AgentDecision]) -> Optional[str]:
+        votes: Dict[str, float] = {}
+        for d in decisions:
+            if d.squad == 3 and not d.is_veto and d.approval and d.recommended_contract:
+                key = d.recommended_contract.upper()
+                votes[key] = votes.get(key, 0.0) + d.confidence
+        if votes:
+            return max(votes, key=lambda k: votes[k])
+        # Fall back to a plain directional view from squad 2.
+        dir_votes: Dict[str, float] = {}
+        for d in decisions:
+            if d.squad == 2 and d.approval and d.recommended_contract in ("CALL", "PUT"):
+                dir_votes[d.recommended_contract] = \
+                    dir_votes.get(d.recommended_contract, 0.0) + d.confidence
+        return max(dir_votes, key=lambda k: dir_votes[k]) if dir_votes else None
+
+    @staticmethod
+    def _leading_overrides(decisions: List[AgentDecision], contract: str) -> Dict[str, Any]:
+        o: Dict[str, Any] = {}
+        for d in decisions:
+            if d.squad == 3 and d.recommended_contract.upper() == contract.upper():
+                for k in ("duration", "duration_unit", "barrier", "digit",
+                          "multiplier", "growth_rate"):
+                    if k in d.extra:
+                        o[k] = d.extra[k]
+        return o
+
+    def _publish(self, phase: str) -> None:
+        self.state.phase = phase
+        self.state.positions = self.execution.open_position_rows()
+        self.state.realized_pnl = self.execution.realized_pnl
+        if self.on_update:
+            try:
+                self.on_update(self.state)
+            except Exception as exc:
+                log.debug("dashboard update failed: %s", exc)
+
+
+def _pip_decimals(active_symbols: List[Dict[str, Any]], symbol: str) -> int:
+    for s in active_symbols:
+        if s.get("symbol") == symbol:
+            pip = s.get("pip")
+            try:
+                return max(0, int(round(-math.log10(float(pip)))))
+            except (TypeError, ValueError):
+                return 2
+    return 2
