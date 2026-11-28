@@ -86,8 +86,12 @@ class TradingLoop:
         self.swarm = swarm or build_swarm(router)
         self.consensus = ConsensusEngine(judge=self.swarm.judge)
         self.execution = ExecutionManager(deriv, self.swarm.sniper)
-        self.focus_override = focus_override
+        self.focus_override = focus_override or settings.focus_symbol or None
         self.on_update = on_update
+        self.started_at = time.time()
+        # Paper equity starts here (real account balance if connected, else
+        # PAPER_BALANCE) and moves with simulated realized P/L.
+        self._paper_start: Optional[float] = None
 
         self.state = SwarmState()
         self._stop = asyncio.Event()
@@ -97,13 +101,18 @@ class TradingLoop:
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def start(self) -> None:
         await self.deriv.connect()
-        if self.deriv.api_token:
+        if getattr(self.deriv, "is_authenticated", False):
             try:
                 auth = await self.deriv.authorize()
                 self.state.balance = float(auth.get("balance") or 0.0)
                 self.state.currency = auth.get("currency", self.state.currency)
             except Exception as exc:
-                log.warning("Authorization failed (continuing read-only): %s", exc)
+                log.warning("Account details unavailable: %s", exc)
+        if settings.trading_mode is TradingMode.PAPER:
+            self._paper_start = self.state.balance or settings.paper_balance
+            self.state.balance = self._paper_start
+            log.info("Paper trading with virtual balance %.2f %s.",
+                     self._paper_start, self.state.currency)
         self.state.start_balance = self.state.balance
         self.state.mode = settings.trading_mode.value
         self.state.running = True
@@ -200,6 +209,9 @@ class TradingLoop:
 
         # 9) Execute.
         self._publish("execute")
+        quotes = ctx.ticks.get(result.trade["symbol"]) or []
+        if quotes:
+            result.trade["spot"] = quotes[-1]
         pos = await self.execution.execute(result.trade)
         if pos is None:
             self.state.last_action = f"APPROVED but execution failed ({result.direction})"
@@ -219,15 +231,26 @@ class TradingLoop:
             ctx.deriv_ping_ms = 0.0
         ctx.llm_health = self.router.health_snapshot()
 
-        if self.deriv.api_token:
-            try:
-                bal = await self.deriv.get_balance()
-                if "balance" in bal:
-                    self.state.balance = float(bal["balance"])
-                    ctx.account_balance = self.state.balance
-                    ctx.currency = bal.get("currency", ctx.currency)
-            except Exception as exc:
-                log.debug("Balance refresh failed: %s", exc)
+        real_balance: Optional[float] = None
+        try:
+            bal = await self.deriv.get_balance()
+            if "balance" in bal:
+                real_balance = float(bal["balance"])
+                ctx.currency = bal.get("currency", ctx.currency)
+        except Exception as exc:
+            log.debug("Balance refresh failed: %s", exc)
+
+        if settings.trading_mode is TradingMode.PAPER:
+            if self._paper_start is None:
+                self._paper_start = real_balance or settings.paper_balance
+            # Settle any paper contracts that have reached expiry first.
+            await self._settle_paper_positions(ctx)
+            self.state.balance = self._paper_start + self.execution.realized_pnl
+            self.state.daily_pnl = self.execution.realized_pnl
+            if not self.state.start_balance:
+                self.state.start_balance = self._paper_start
+        elif real_balance is not None:
+            self.state.balance = real_balance
         ctx.account_balance = self.state.balance
 
         # Open positions snapshot (from our own tracker).
@@ -252,6 +275,28 @@ class TradingLoop:
         self.state.llm_health = ctx.llm_health
         self.state.balance = ctx.account_balance
         self.state.currency = ctx.currency
+
+    async def _settle_paper_positions(self, ctx: MarketContext) -> None:
+        """Close paper contracts whose (simulated) expiry has passed."""
+        from engine.execution import paper_outcome
+        now = time.time()
+        due = [p for p in self.execution.open_positions
+               if p.is_paper and p.expiry_time is not None and now >= p.expiry_time]
+        for pos in due:
+            try:
+                resp = await self.deriv.ticks_history(pos.symbol, count=1, style="ticks")
+                prices = (resp.get("history") or {}).get("prices") or []
+                if not prices:
+                    continue
+                exit_spot = float(prices[-1])
+            except Exception as exc:
+                log.debug("Paper settle quote for %s failed: %s", pos.symbol, exc)
+                continue
+            pip = _pip_decimals(self._active_symbols, pos.symbol)
+            profit = paper_outcome(pos, exit_spot, pip)
+            pos.exit_spot = exit_spot
+            pos.closed_time = now
+            await self.execution.settle_paper(pos, round(profit, 2))
 
     async def _select_focus(self, ctx: MarketContext) -> None:
         # Explicit override skips the scanner squad (cheaper, deterministic).
@@ -337,8 +382,15 @@ class TradingLoop:
             proposal = await self.deriv.proposal(params)
             if proposal and proposal.get("id"):
                 ctx.proposals[leading] = proposal
+                return
         except Exception as exc:
             log.debug("proposal for %s %s failed: %s", ctx.focus_symbol, leading, exc)
+        if settings.trading_mode is TradingMode.PAPER:
+            # Public channel may not quote contracts; give paper mode a clearly
+            # labelled estimate so the payout/risk agents can still reason.
+            ctx.proposals[leading] = {
+                "id": "paper-estimate", "ask_price": provisional_stake,
+                "payout": round(provisional_stake * 1.9, 2), "estimated": True}
 
     async def _run_agents(self, agents: List[BaseTradingAgent],
                           ctx: MarketContext) -> List[AgentDecision]:

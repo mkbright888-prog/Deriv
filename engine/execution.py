@@ -50,9 +50,16 @@ class Position:
     exit_reason: str = ""
     longcode: str = ""
     overrides: Dict[str, Any] = field(default_factory=dict)
+    # Paper-trade simulation inputs
+    entry_spot: Optional[float] = None
+    payout: Optional[float] = None
+    expiry_time: Optional[float] = None
+    exit_spot: Optional[float] = None
+    closed_time: Optional[float] = None
+    estimated: bool = False                  # priced without a live proposal
 
     def to_row(self) -> Dict[str, Any]:
-        age = time.time() - self.entry_time
+        age = (self.closed_time or time.time()) - self.entry_time
         return {
             "contract_id": str(self.contract_id)[:16],
             "symbol": self.symbol,
@@ -62,7 +69,83 @@ class Position:
             "status": self.status,
             "age_s": int(age),
             "paper": self.is_paper,
+            "entry_spot": self.entry_spot,
+            "exit_spot": self.exit_spot,
+            "expires_in_s": (max(0, int(self.expiry_time - time.time()))
+                             if self.expiry_time and self.status == "open" else None),
+            "exit_reason": self.exit_reason,
+            "estimated": self.estimated,
         }
+
+
+# Expected seconds per tick for duration conversion (1-second indices tick 1/s,
+# classic volatility indices about every 2s).
+def _seconds_per_tick(symbol: str) -> float:
+    return 1.0 if symbol.upper().startswith("1HZ") else 2.0
+
+
+def contract_duration_s(symbol: str, contract_type: str, overrides: Dict[str, Any],
+                        default_s: float = 60.0) -> float:
+    """Approximate wall-clock lifetime of a contract (for paper settlement)."""
+    dur = overrides.get("duration")
+    unit = str(overrides.get("duration_unit", "t"))
+    ct = contract_type.upper()
+    if dur is None:
+        if ct in {"MULTUP", "MULTDOWN", "ACCU"}:
+            return default_s
+        dur = 5                                   # sniper default: 5 ticks
+    dur = float(dur)
+    return {
+        "t": dur * _seconds_per_tick(symbol),
+        "s": dur, "m": dur * 60, "h": dur * 3600, "d": dur * 86400,
+    }.get(unit, dur * _seconds_per_tick(symbol))
+
+
+_UP = {"CALL", "CALLE", "HIGHER", "RISE", "ONETOUCH", "MULTUP", "TURBOSLONG", "ACCU"}
+_DOWN = {"PUT", "PUTE", "LOWER", "FALL", "NOTOUCH", "MULTDOWN", "TURBOSSHORT"}
+
+
+def paper_outcome(pos: "Position", exit_spot: float, pip_decimals: int) -> float:
+    """
+    Simulated P/L of a paper position closed at `exit_spot`.
+
+    * Binary/digit contracts: win → payout − stake, loss → −stake.
+    * Multipliers: stake × multiplier × % move, floored at −stake.
+    Touch/no-touch, accumulators and turbos are approximated as directional
+    binaries — good enough to judge the swarm, not an exact Deriv replica.
+    """
+    ct = pos.contract_type.upper()
+    entry = pos.entry_spot
+    stake = pos.stake
+    payout = pos.payout if pos.payout else stake * 1.9
+
+    if ct in {"MULTUP", "MULTDOWN"} and entry:
+        mult = float(pos.overrides.get("multiplier", 100))
+        move = (exit_spot - entry) / entry
+        if ct == "MULTDOWN":
+            move = -move
+        return max(-stake, stake * mult * move)
+
+    if ct.startswith("DIGIT"):
+        from quant.indicators import last_digit
+        d = last_digit(exit_spot, pip_decimals)
+        barrier = int(pos.overrides.get("barrier", pos.overrides.get("digit", 5)))
+        win = {
+            "DIGITEVEN": d % 2 == 0, "DIGITODD": d % 2 == 1,
+            "DIGITOVER": d > barrier, "DIGITUNDER": d < barrier,
+            "DIGITMATCH": d == barrier, "DIGITDIFF": d != barrier,
+        }.get(ct, False)
+        return (payout - stake) if win else -stake
+
+    if entry is None:
+        return 0.0
+    if ct in _UP:
+        win = exit_spot > entry
+    elif ct in _DOWN:
+        win = exit_spot < entry
+    else:
+        win = False
+    return (payout - stake) if win else -stake
 
 
 class ExecutionManager:
@@ -97,15 +180,26 @@ class ExecutionManager:
         params = self.sniper.build_proposal_params(
             symbol, contract_type, stake, currency, overrides=overrides)
 
+        paper = settings.trading_mode is TradingMode.PAPER
+        estimated = False
+
         # 1) Price it.
         try:
             proposal = await self.deriv.proposal(params)
-        except DerivError as exc:
-            log.warning("Proposal rejected for %s %s: %s", symbol, contract_type, exc)
-            return None
-        except Exception as exc:
-            log.error("Proposal request failed: %s", exc)
-            return None
+        except Exception as exc:  # noqa: BLE001
+            if paper and trade.get("spot") is not None:
+                # The public market-data channel may not quote contracts. For a
+                # paper trade, price it with a conservative estimate instead.
+                log.warning("Proposal unavailable (%s); paper trade priced with "
+                            "an estimated 1.90x payout.", exc)
+                proposal = {"id": f"paper-est-{int(time.time()*1000)}",
+                            "ask_price": stake, "payout": round(stake * 1.9, 2),
+                            "spot": trade["spot"]}
+                estimated = True
+            else:
+                log.warning("Proposal rejected for %s %s: %s",
+                            symbol, contract_type, exc)
+                return None
 
         proposal_id = proposal.get("id")
         ask_price = _num(proposal.get("ask_price")) or stake
@@ -126,11 +220,17 @@ class ExecutionManager:
 
         is_paper = bool(receipt.get("paper"))
         contract_id = str(receipt.get("contract_id", f"unknown-{int(time.time()*1000)}"))
+        now = time.time()
         pos = Position(
             contract_id=contract_id, symbol=symbol, contract_type=contract_type,
             stake=stake, buy_price=_num(receipt.get("buy_price")) or ask_price,
-            entry_time=time.time(), is_paper=is_paper,
-            longcode=receipt.get("longcode", ""), overrides=overrides,
+            entry_time=now, is_paper=is_paper,
+            longcode=receipt.get("longcode", "") or proposal.get("longcode", ""),
+            overrides=overrides,
+            entry_spot=_num(proposal.get("spot")) or _num(trade.get("spot")),
+            payout=_num(proposal.get("payout")),
+            expiry_time=now + contract_duration_s(symbol, contract_type, overrides),
+            estimated=estimated,
         )
         self.positions[contract_id] = pos
         log.info("%s OPENED %s %s stake=%.2f id=%s",

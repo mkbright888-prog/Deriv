@@ -43,6 +43,8 @@ def _parse_args() -> argparse.Namespace:
                    help="disable the Rich dashboard; log to stderr instead")
     p.add_argument("--interval", type=float, default=None,
                    help="override scan interval (seconds)")
+    p.add_argument("--web", action="store_true",
+                   help="serve the web dashboard on $PORT (for cloud hosting)")
     p.add_argument("--login", action="store_true",
                    help="sign in with Deriv (OAuth) to save a token, then exit")
     p.add_argument("--setup", action="store_true",
@@ -51,12 +53,11 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _apply_overrides(args: argparse.Namespace) -> None:
-    # config.settings is frozen; override via the process environment before use.
-    import os
+    # `settings` is a frozen dataclass built at import time, so CLI overrides
+    # must patch the live object (setting env vars here would be too late).
     if args.mode:
-        os.environ["TRADING_MODE"] = args.mode
+        object.__setattr__(settings, "trading_mode", TradingMode(args.mode))
     if args.interval:
-        # settings is already built; patch the live object's scan interval.
         object.__setattr__(settings, "scan_interval_s", args.interval)
 
 
@@ -103,7 +104,32 @@ async def _run(args: argparse.Namespace) -> int:
             except (NotImplementedError, RuntimeError):
                 pass  # Windows / no event loop signal support
 
-        if args.no_dashboard:
+        if args.web:
+            # Web dashboard (for cloud hosting). Keep the page up even if the
+            # trading loop crashes, and restart the loop with backoff.
+            import os
+            from engine.web import Dashboard as WebDashboard
+            web_dash = WebDashboard(loop)
+            port = int(os.environ.get("PORT", "8080"))
+
+            async def _loop_forever() -> None:
+                delay = 5.0
+                while not stop_requested.is_set():
+                    try:
+                        await loop.start()
+                        if args.cycles > 0 or stop_requested.is_set():
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        log.error("Trading loop crashed: %s — restarting in %.0fs",
+                                  exc, delay)
+                        loop.state.last_action = f"loop error: {exc}"
+                        loop._stop.clear()
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 120.0)
+
+            await asyncio.gather(_loop_forever(),
+                                 web_dash.serve(port, stop_event=stop_requested))
+        elif args.no_dashboard:
             await loop.start()
         else:
             from engine.dashboard import Dashboard

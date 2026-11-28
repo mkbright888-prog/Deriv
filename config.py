@@ -212,11 +212,13 @@ LLM_ROUTING: Dict[TaskClass, List[tuple[Provider, str]]] = {
         (Provider.GEMINI, "pro"),
         (Provider.GEMINI, "flash"),
         (Provider.NVIDIA, "nemotron"),
+        (Provider.GROQ, "main"),        # last resort when free quotas run out
     ],
     TaskClass.HEAVY_REASON: [
         (Provider.NVIDIA, "heavy"),
         (Provider.NVIDIA, "nemotron"),
         (Provider.GEMINI, "pro"),
+        (Provider.GROQ, "main"),        # last resort when free quotas run out
     ],
     TaskClass.CONSENSUS: [
         (Provider.NVIDIA, "heavy"),
