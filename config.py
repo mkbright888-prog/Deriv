@@ -88,10 +88,23 @@ def _env_int(key: str, default: int) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 @dataclass(frozen=True)
 class DerivConfig:
-    app_id: str = _env("DERIV_APP_ID", "1089")
+    """
+    Deriv's current Options API (developers.deriv.com).
+
+    * Public market data: a no-auth WebSocket — enough for paper trading.
+    * Account access: Personal Access Token (``pat_…``) + an App ID registered on
+      developers.deriv.com → REST ``/accounts`` → ``/otp`` → one-time WS URL.
+      Legacy App IDs (e.g. 1089) do NOT work with this API.
+    """
+    # App ID from developers.deriv.com (NOT a legacy id). Only needed with a PAT.
+    app_id: str = _env("DERIV_APP_ID", "")
     api_token: str = _env("DERIV_API_TOKEN", "")
-    endpoint: str = _env("DERIV_ENDPOINT", "wss://ws.derivws.com/websockets/v3")
+    account_type: str = _env("DERIV_ACCOUNT_TYPE", "demo").lower()   # demo | real
     default_currency: str = _env("DEFAULT_CURRENCY", "USD")
+
+    rest_base: str = _env("DERIV_REST_BASE", "https://api.derivws.com")
+    public_ws_url: str = _env(
+        "DERIV_PUBLIC_WS", "wss://api.derivws.com/trading/v1/options/ws/public")
 
     # Connection behaviour
     ping_interval_s: float = 20.0          # app-level Deriv ping keepalive
@@ -100,33 +113,20 @@ class DerivConfig:
     reconnect_base_delay_s: float = 1.0    # exponential backoff base
     reconnect_max_delay_s: float = 30.0
 
-    # Some networks/edges (Cloudflare) reject bot-looking WebSocket clients with
-    # HTTP 520/403. Presenting a browser User-Agent + Origin avoids that. The
-    # alternate hosts are tried in order if the primary endpoint fails.
     ws_user_agent: str = _env(
         "DERIV_WS_USER_AGENT",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-    ws_origin: str = _env("DERIV_WS_ORIGIN", "https://app.deriv.com")
+
+    @property
+    def has_account_credentials(self) -> bool:
+        """True when a PAT and a (new-style) App ID are both configured."""
+        tok = self.api_token
+        return bool(tok and self.app_id and not tok.lower().startswith("your_"))
 
     @property
     def url(self) -> str:
-        return f"{self.endpoint}?app_id={self.app_id}"
-
-    @property
-    def endpoints(self) -> tuple[str, ...]:
-        """Primary endpoint first, then known alternates (de-duplicated)."""
-        alternates = (
-            self.endpoint,
-            "wss://ws.derivws.com/websockets/v3",
-            "wss://ws.binaryws.com/websockets/v3",
-            "wss://frontend.binaryws.com/websockets/v3",
-        )
-        seen: list[str] = []
-        for ep in alternates:
-            if ep and ep not in seen:
-                seen.append(ep)
-        return tuple(seen)
+        return self.public_ws_url
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -281,9 +281,20 @@ class Settings:
     risk: RiskConfig = field(default_factory=RiskConfig)
     consensus: ConsensusConfig = field(default_factory=ConsensusConfig)
 
-    # Main loop cadence
-    scan_interval_s: float = 2.0            # how often Squad 1 re-scans
+    # Main loop cadence. Each cycle costs ~15 LLM calls, so on free API tiers
+    # keep this generous (Render deploy sets 90s).
+    scan_interval_s: float = _env_float("SCAN_INTERVAL_S", 2.0)
     top_assets_to_analyse: int = 3          # Squad 1 narrows the market to N assets
+    # Pin the bot to one symbol (skips the 4 scanner LLM calls). Empty = auto-scan.
+    focus_symbol: str = _env("FOCUS_SYMBOL", "")
+
+    # Paper trading starts from this virtual balance when no real account is
+    # connected (public market-data mode).
+    paper_balance: float = _env_float("PAPER_BALANCE", 10000.0)
+
+    # Web dashboard. If set, the dashboard requires this password (HTTP Basic,
+    # any username). Strongly recommended whenever the dashboard is public.
+    dashboard_password: str = _env("DASHBOARD_PASSWORD", "")
 
     def provider(self, p: Provider) -> ProviderConfig:
         return self.providers[p]
@@ -295,10 +306,10 @@ class Settings:
         """
         problems: List[str] = []
 
-        if require_trading and not self.deriv.api_token:
-            problems.append("DERIV_API_TOKEN is empty — cannot authorize for trading.")
-        if not self.deriv.app_id:
-            problems.append("DERIV_APP_ID is empty.")
+        if require_trading and not self.deriv.has_account_credentials:
+            problems.append(
+                "Live trading needs DERIV_API_TOKEN (pat_…) AND a DERIV_APP_ID "
+                "registered on developers.deriv.com (legacy ids like 1089 don't work).")
 
         if require_llm:
             enabled = [p.name.value for p in self.providers.values() if p.enabled]
@@ -310,8 +321,8 @@ class Settings:
             else:
                 log.info("LLM providers enabled: %s", ", ".join(enabled))
 
-        if self.trading_mode is TradingMode.LIVE and not self.deriv.api_token:
-            problems.append("TRADING_MODE=live but DERIV_API_TOKEN is empty.")
+        if self.trading_mode is TradingMode.LIVE and not self.deriv.has_account_credentials:
+            problems.append("TRADING_MODE=live but DERIV_API_TOKEN / DERIV_APP_ID are not both set.")
 
         return problems
 

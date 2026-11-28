@@ -1,9 +1,21 @@
 """
 core.deriv_client
 ─────────────────
-Async wrapper around the Deriv WebSocket API v3.
+Async wrapper around Deriv's current **Options API** (developers.deriv.com).
 
-    wss://ws.derivws.com/websockets/v3?app_id=APP_ID
+    Public market data (no auth):
+        wss://api.derivws.com/trading/v1/options/ws/public
+    Account access (PAT + App ID):
+        GET  https://api.derivws.com/trading/v1/options/accounts
+        POST https://api.derivws.com/trading/v1/options/accounts/{id}/otp
+        → {"data": {"url": "wss://…/ws/demo?otp=…"}}   (single-use, 120 s)
+
+The message protocol is the familiar Deriv JSON one (req_id, subscribe, ticks,
+proposal, buy…), with renames handled here so the rest of the system is
+unchanged: proposals take `underlying_symbol`, and active_symbols entries come
+back as `underlying_symbol` / `underlying_symbol_name` / `pip_size` (normalised
+to `symbol` / `display_name` / `pip`). The legacy ws.derivws.com/websockets/v3
+endpoint is deprecated and returns HTTP 520.
 
 What it gives you
 ─────────────────
@@ -137,9 +149,13 @@ class DerivClient:
     ) -> None:
         cfg = settings.deriv
         self.app_id = app_id or cfg.app_id
-        self.endpoint = endpoint or cfg.endpoint
+        self.endpoint = endpoint or cfg.public_ws_url
         self.api_token = api_token or cfg.api_token
         self._cfg = cfg
+        # Which channel we're on: "public" (market data only) or "demo"/"real".
+        self.channel: str = "public"
+        self.account_id: Optional[str] = None
+        self.accounts: List[Dict[str, Any]] = []
 
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._req_id = 0
@@ -163,11 +179,16 @@ class DerivClient:
     # ── connection lifecycle ─────────────────────────────────────────────────
     @property
     def url(self) -> str:
-        return f"{self.endpoint}?app_id={self.app_id}"
+        return self.endpoint
 
     @property
     def is_connected(self) -> bool:
         return self._ws is not None and self._connected_evt.is_set()
+
+    @property
+    def is_authenticated(self) -> bool:
+        """True when connected to an account channel (demo/real), not public."""
+        return self.channel in ("demo", "real")
 
     async def connect(self) -> None:
         """Open the socket and start the reader + keepalive tasks."""
@@ -176,36 +197,94 @@ class DerivClient:
                 return
             await self._open_socket()
 
-    async def _open_socket(self) -> None:
-        # Browser-like headers so Cloudflare doesn't reject us as a bot (HTTP 520).
-        headers = {
-            "User-Agent": self._cfg.ws_user_agent,
-            "Origin": self._cfg.ws_origin,
+    # ── REST (accounts + one-time WebSocket URL) ─────────────────────────────
+    def _rest_headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_token}",
+            "Deriv-App-ID": str(self.app_id),
+            "Content-Type": "application/json",
+            "Accept": "application/json",
         }
-        # Try the configured endpoint first, then known alternates.
-        endpoints = self._cfg.endpoints
-        last_exc: Optional[Exception] = None
-        for ep in endpoints:
-            url = f"{ep}?app_id={self.app_id}"
-            try:
-                log.info("Connecting to %s", url)
-                self._ws = await self._ws_connect(url, headers)
-                self.endpoint = ep            # stick with whichever worked
-                break
-            except Exception as exc:
-                last_exc = exc
-                log.warning("Connect to %s failed: %s: %s",
-                            ep, type(exc).__name__, str(exc)[:120])
-        else:
+
+    async def _rest(self, method: str, path: str) -> Dict[str, Any]:
+        import httpx
+        url = f"{self._cfg.rest_base}{path}"
+        async with httpx.AsyncClient(timeout=20.0, trust_env=True) as http:
+            resp = await http.request(method, url, headers=self._rest_headers())
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if resp.status_code >= 400:
+            errs = body.get("errors") or [{}]
+            err = errs[0] if isinstance(errs, list) and errs else {}
+            raise DerivError(str(err.get("code", resp.status_code)),
+                             str(err.get("message", resp.text[:200])), echo=body)
+        return body
+
+    async def fetch_accounts(self) -> List[Dict[str, Any]]:
+        """GET /trading/v1/options/accounts → list of {account_id, balance, …}."""
+        body = await self._rest("GET", "/trading/v1/options/accounts")
+        self.accounts = list(body.get("data") or [])
+        return self.accounts
+
+    def _choose_account(self) -> Optional[Dict[str, Any]]:
+        want = self._cfg.account_type
+        active = [a for a in self.accounts if a.get("status", "active") == "active"]
+        for a in active:
+            if a.get("account_type") == want:
+                return a
+        return active[0] if active else None
+
+    async def _resolve_ws_url(self) -> str:
+        """
+        With a PAT + App ID: list accounts, pick demo/real, request a fresh OTP
+        and return its single-use WebSocket URL. Otherwise (or on any failure)
+        fall back to the public market-data channel.
+        """
+        if not self._cfg.has_account_credentials:
+            self.channel = "public"
+            return self._cfg.public_ws_url
+        try:
+            if not self.accounts:
+                await self.fetch_accounts()
+            acct = self._choose_account()
+            if not acct:
+                raise DerivError("AccountNotFound", "no active Options account found")
+            self.account_id = acct["account_id"]
+            self.balance = float(acct.get("balance") or 0.0)
+            self.currency = acct.get("currency") or self.currency
+            self.loginid = self.account_id
+            body = await self._rest(
+                "POST", f"/trading/v1/options/accounts/{self.account_id}/otp")
+            url = (body.get("data") or {}).get("url")
+            if not url:
+                raise DerivError("NoOtpUrl", f"OTP response had no url: {body}")
+            self.channel = acct.get("account_type", "demo")
+            log.info("Using %s account %s (balance %.2f %s).", self.channel,
+                     self.account_id, self.balance, self.currency)
+            return url
+        except Exception as exc:  # noqa: BLE001
+            log.error("Account login failed (%s) — falling back to PUBLIC market "
+                      "data only (paper trading still works).", exc)
+            self.channel = "public"
+            return self._cfg.public_ws_url
+
+    async def _open_socket(self) -> None:
+        url = await self._resolve_ws_url()
+        safe = url.split("?", 1)[0]                 # never log the OTP
+        headers = {"User-Agent": self._cfg.ws_user_agent}
+        log.info("Connecting to %s (%s channel)", safe, self.channel)
+        try:
+            self._ws = await self._ws_connect(url, headers)
+        except Exception as exc:
             raise DerivConnectionError(
-                f"could not connect to any Deriv endpoint ({len(endpoints)} tried). "
-                f"Last error: {last_exc}")
+                f"could not connect to {safe}: {type(exc).__name__}: {exc}") from exc
+        self.endpoint = safe
+        self._authorized = self.is_authenticated
 
         self._connected_evt.set()
         self._closing = False
-
-        # (Re)start background tasks.
-        # (continued below)
         await self._start_background_tasks()
 
     async def _ws_connect(self, url: str, headers: Dict[str, str]):
@@ -379,9 +458,9 @@ class DerivClient:
                     log.info("Reconnect attempt %d/%d in %.1fs",
                              attempt, self._cfg.reconnect_max_attempts, delay)
                     await asyncio.sleep(delay)
+                    # _open_socket fetches a fresh single-use OTP URL, which is
+                    # what re-authenticates on the new API.
                     await self._open_socket()
-                    if self._authorized and self.api_token:
-                        await self._do_authorize(self.api_token)
                     await self._replay_subscriptions()
                     log.info("Reconnected and restored %d subscription(s).",
                              len(self._subs))
@@ -472,25 +551,24 @@ class DerivClient:
     #  High-level API
     # ══════════════════════════════════════════════════════════════════════════
     async def authorize(self, token: Optional[str] = None) -> Dict[str, Any]:
-        token = token or self.api_token
-        if not token:
+        """
+        The new API has no `authorize` message — authentication happens via the
+        OTP WebSocket URL during connect(). This returns the connected account's
+        details in the legacy shape {loginid, balance, currency} for callers.
+        """
+        if token:
+            self.api_token = token
+        if not self.is_authenticated:
             raise DerivConnectionError(
-                "No API token provided (set DERIV_API_TOKEN or pass token=).")
-        return await self._do_authorize(token)
-
-    async def _do_authorize(self, token: str) -> Dict[str, Any]:
-        resp = await self.send({"authorize": token})
-        auth = resp.get("authorize", {})
-        self._authorized = True
-        self.api_token = token
-        self.loginid = auth.get("loginid")
-        self.balance = auth.get("balance")
-        self.currency = auth.get("currency", self.currency)
-        log.info("Authorized as %s (balance=%.2f %s)",
-                 self.loginid, self.balance or 0.0, self.currency)
-        return auth
+                "Not on an account channel. Set DERIV_API_TOKEN (pat_…) and a "
+                "DERIV_APP_ID from developers.deriv.com, then reconnect.")
+        return {"loginid": self.loginid, "balance": self.balance,
+                "currency": self.currency, "account_type": self.channel}
 
     async def get_balance(self, subscribe: bool = False) -> Dict[str, Any]:
+        if not self.is_authenticated:
+            # Public channel has no account; report nothing rather than error.
+            return {}
         if subscribe:
             sub = await self._subscribe({"balance": 1})
             first = await sub.get()
@@ -508,18 +586,19 @@ class DerivClient:
         Used by the Global Market Scanner (Agent 1).
         """
         resp = await self.send({"active_symbols": product_type})
-        return resp.get("active_symbols", [])
+        return [_normalize_symbol(s) for s in resp.get("active_symbols", [])]
 
     async def contracts_for(
         self, symbol: str, currency: Optional[str] = None,
         product_type: str = "basic",
     ) -> Dict[str, Any]:
-        """Available contract types / durations / barriers for one symbol."""
-        resp = await self.send({
-            "contracts_for": symbol,
-            "currency": currency or self.currency,
-            "product_type": product_type,
-        })
+        """
+        Available contract types / durations / barriers for one symbol.
+        (The new API's request schema is strict: only `contracts_for` is allowed;
+        `currency`/`product_type` are accepted here for backward compatibility
+        and ignored.)
+        """
+        resp = await self.send({"contracts_for": symbol})
         return resp.get("contracts_for", {})
 
     async def ticks_history(
@@ -579,6 +658,10 @@ class DerivClient:
         * subscribe=False → returns the proposal dict (one-shot)
         * subscribe=True  → returns a Subscription streaming live re-prices
         """
+        params = dict(params)
+        # New API renamed `symbol` → `underlying_symbol` for proposals.
+        if "symbol" in params and "underlying_symbol" not in params:
+            params["underlying_symbol"] = params.pop("symbol")
         payload = {"proposal": 1, "currency": self.currency, **params}
         if subscribe:
             return await self._subscribe(payload)
@@ -699,3 +782,20 @@ if __name__ == "__main__":
             await client.close()
 
     asyncio.run(_demo())
+
+
+def _normalize_symbol(s: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Map the new API's active_symbols fields onto the legacy names the rest of
+    the system uses, keeping the originals too:
+        underlying_symbol → symbol, underlying_symbol_name → display_name,
+        pip_size → pip
+    """
+    out = dict(s)
+    if "symbol" not in out and "underlying_symbol" in out:
+        out["symbol"] = out["underlying_symbol"]
+    if "display_name" not in out and "underlying_symbol_name" in out:
+        out["display_name"] = out["underlying_symbol_name"]
+    if "pip" not in out and "pip_size" in out:
+        out["pip"] = out["pip_size"]
+    return out
