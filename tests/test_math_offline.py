@@ -128,6 +128,20 @@ def run():
     check("turbo knock-out = touch probability", close(ko["knockout_prob"], m.touch_probability(S, 990, sig, T), 1e-5))
     check("synthetic sigma R_75 = 0.75, 1HZ100V = 1.0",
           m.synthetic_sigma("R_75") == 0.75 and m.synthetic_sigma("1HZ100V") == 1.0)
+    print("\n== discrete (per-tick) barrier monitoring ==")
+    import math as _m
+    T5 = m.duration_to_years(5, "t", "R_75")
+    sd = 40000 * 0.75 * _m.sqrt(T5)
+    cont = m.touch_probability(40000, 40000 + sd, 0.75, T5)
+    disc = m.discrete_barrier_probabilities(40000, 0.75, 5, "R_75", upper=40000 + sd)["touch_upper"]
+    check("5-tick 1σ One-Touch: discrete ≈0.22 < continuous 0.32 (no fake edge)",
+          0.19 < disc < 0.25 and cont > 0.31, f"discrete {disc:.3f} vs continuous {cont:.3f}")
+    check("…so a 3.71x payout is −EV on Deriv's tick monitoring", disc * 3.71 - 1 < -0.1)
+    T5m = m.duration_to_years(5, "m", "R_75")
+    sd5 = 40000 * 0.75 * _m.sqrt(T5m)
+    r = m.discrete_barrier_probabilities(40000, 0.75, 150, "R_75", upper=40000 + sd5, lower=40000 - sd5)
+    check("many ticks → converges toward continuous", abs(r["touch_upper"] - m.touch_probability(
+        40000, 40000 + sd5, 0.75, T5m)) < 0.03 and abs(r["stay_inside"] + r["touch_any"] - 1) < 1e-9)
     print("\n✅ MATH ENGINE TEST PASSED")
 
 

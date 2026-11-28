@@ -191,8 +191,12 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         hb = 0.5 * one_sd
         add("HIGHER", h, qm.digital_probability(S, S + hb, sigma, T, True), {**base, "barrier": off(hb)}, f"HIGHER:{tag}")
         add("LOWER", h, qm.digital_probability(S, S - hb, sigma, T, False), {**base, "barrier": off(-hb)}, f"LOWER:{tag}")
+        # Barrier contracts are checked on each tick, not continuously: price
+        # them on simulated discrete ticks (continuous formulas overstate touches).
+        n_ticks = max(1, int(round(dur if unit == "t" else
+                                   T * qm.SECONDS_PER_YEAR / qm.seconds_per_tick(sym))))
         tb = 1.0 * one_sd
-        pt = qm.touch_probability(S, S + tb, sigma, T)
+        pt = qm.discrete_barrier_probabilities(S, sigma, n_ticks, sym, upper=S + tb)["touch_upper"]
         add("ONETOUCH", h, pt, {**base, "barrier": off(tb)}, f"ONETOUCH:{tag}")
         add("NOTOUCH", h, 1 - pt, {**base, "barrier": off(tb)}, f"NOTOUCH:{tag}")
         eb = 1.0 * one_sd
@@ -201,7 +205,8 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         add("EXPIRYRANGE", h, pin, band, f"EXPIRYRANGE:{tag}")
         add("EXPIRYMISS", h, 1 - pin, band, f"EXPIRYMISS:{tag}")
         rb = 1.5 * one_sd
-        stay = qm.range_stay_probability(S, S - rb, S + rb, sigma, T)
+        stay = qm.discrete_barrier_probabilities(S, sigma, n_ticks, sym, upper=S + rb,
+                                                 lower=S - rb)["stay_inside"]
         band2 = {**base, "barrier": off(rb), "barrier2": off(-rb)}
         add("RANGE", h, stay, band2, f"RANGE:{tag}")
         add("UPORDOWN", h, 1 - stay, band2, f"UPORDOWN:{tag}")

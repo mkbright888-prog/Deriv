@@ -574,6 +574,28 @@ def simulate_paths(S: float, sigma: float, n_steps: int, dt_years: float,
     return S * np.exp(logp)
 
 
+def discrete_barrier_probabilities(S: float, sigma: float, n_ticks: int, symbol: str = "",
+                                   upper: Optional[float] = None, lower: Optional[float] = None,
+                                   n_paths: int = 8000, seed: Optional[int] = 11) -> Dict[str, float]:
+    """
+    Barrier probabilities when the barrier is checked ONLY on each tick, as Deriv
+    does. The continuous-monitoring formulas (touch_probability,
+    range_stay_probability) overstate touches badly over a few ticks — e.g. a
+    1σ One-Touch over 5 ticks is ~0.32 continuous but far less on 5 discrete
+    ticks — which would show a fake "edge". Returns
+    {touch_upper, touch_lower, touch_any, stay_inside} (inside = strictly between).
+    """
+    n_ticks = max(1, int(n_ticks))
+    dt = seconds_per_tick(symbol) / SECONDS_PER_YEAR
+    P = simulate_paths(S, sigma, n_ticks, dt, n_paths, seed=seed)[:, 1:]
+    up = (P >= upper).any(axis=1) if upper is not None else np.zeros(len(P), bool)
+    dn = (P <= lower).any(axis=1) if lower is not None else np.zeros(len(P), bool)
+    anyt = up | dn
+    return {"touch_upper": float(up.mean()), "touch_lower": float(dn.mean()),
+            "touch_any": float(anyt.mean()), "stay_inside": float(1.0 - anyt.mean()),
+            "n_ticks": n_ticks, "n_paths": n_paths}
+
+
 def mc_contract_probability(contract: str, S: float, sigma: float, ticks: int,
                             symbol: str = "", selected_tick: Optional[int] = None,
                             n_paths: int = 20_000, seed: Optional[int] = 7) -> Dict[str, Any]:
