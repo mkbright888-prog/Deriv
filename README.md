@@ -19,8 +19,8 @@ native Deriv WebSocket API. LLM reasoning is load-balanced across **Groq**,
 | Phase | Scope | State |
 |------:|-------|:-----:|
 | **1** | Scaffold, config, LLM router, Deriv client | ✅ **done** |
-| 2 | 20 agents + quantitative engine | ⏳ next |
-| 3 | Consensus engine, execution loop, CLI dashboard | ⏳ planned |
+| **2** | 20 agents + quantitative engine | ✅ **done** |
+| 3 | Consensus engine, execution loop, CLI dashboard | ⏳ next |
 
 ---
 
@@ -41,16 +41,21 @@ Deriv/
 ├── utils/
 │   └── logger.py             # ✅ shared colour logger
 │
-├── agents/                   # ⏳ Phase 2 — the 20 agents
-│   ├── base_agent.py         #    BaseTradingAgent + structured JSON decision
-│   ├── squad1_scanners.py    #    Agents 1–4  (Groq)
-│   ├── squad2_analysts.py    #    Agents 5–9  (Gemini)
-│   ├── squad3_strategists.py #    Agents 10–14 (Nvidia)
-│   ├── squad4_risk.py        #    Agents 15–17 (Nvidia)
-│   └── squad5_consensus.py   #    Agents 18–20 (Groq)
+├── agents/                   # ✅ Phase 2 — the 20 agents
+│   ├── schemas.py            # ✅ AgentDecision + MarketContext + JSON schema
+│   ├── base_agent.py         # ✅ BaseTradingAgent (LLM + deterministic flavours)
+│   ├── squad1_scanners.py    # ✅ Agents 1–4  (Groq)
+│   ├── squad2_analysts.py    # ✅ Agents 5–9  (Gemini)
+│   ├── squad3_strategists.py # ✅ Agents 10–14 (Nvidia)
+│   ├── squad4_risk.py        # ✅ Agents 15–17 (Nvidia)
+│   ├── squad5_consensus.py   # ✅ Agents 18–20 (Groq)
+│   └── registry.py           # ✅ build_swarm() → all 20 with lookups
 │
-├── quant/                    # ⏳ Phase 2 — deterministic math
-│   └── indicators.py         #    RSI/MACD/BB/ATR/Ichimoku/Z-score, digit stats
+├── quant/                    # ✅ Phase 2 — deterministic math
+│   └── indicators.py         # ✅ RSI/MACD/BB/ATR/Ichimoku/Z-score, digit stats
+│
+├── tests/
+│   └── test_swarm_offline.py # ✅ 36-check offline swarm smoke test (no keys)
 │
 ├── engine/                   # ⏳ Phase 3
 │   ├── consensus.py          #    weighted vote + veto logic
@@ -77,6 +82,13 @@ cp .env.example .env         # then fill in your keys
 python config.py                 # prints resolved config + which providers are enabled
 python -m core.deriv_client      # connects, lists markets, streams 5 live R_75 ticks (no key needed)
 python -m core.llm_router        # one JSON decision through the router (needs ≥1 LLM key)
+```
+
+### Verify Phase 2 (no keys needed)
+
+```bash
+python -m quant.indicators       # indicator snapshot on a synthetic series
+python -m tests.test_swarm_offline   # builds all 20 agents, runs 36 checks with a mock LLM
 ```
 
 ---
