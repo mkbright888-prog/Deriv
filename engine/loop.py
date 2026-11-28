@@ -86,7 +86,7 @@ class TradingLoop:
         self.swarm = swarm or build_swarm(router)
         self.consensus = ConsensusEngine(judge=self.swarm.judge)
         self.execution = ExecutionManager(deriv, self.swarm.sniper)
-        self.focus_override = focus_override or settings.focus_symbol or None
+        self._cli_focus = focus_override           # --symbol beats the panel setting
         self.on_update = on_update
         self.started_at = time.time()
         # Paper equity starts here (real account balance if connected, else
@@ -95,8 +95,16 @@ class TradingLoop:
 
         self.state = SwarmState()
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()              # cut the inter-cycle sleep short
+        self._reconnect_requested = False
+        self._live_day: Optional[tuple] = None    # (utc date, balance at day start)
         self._active_symbols: List[Dict[str, Any]] = []
         self._symbols_loaded_at = 0.0
+
+    @property
+    def focus_override(self) -> Optional[str]:
+        """Live: CLI --symbol, else the (dashboard-editable) FOCUS_SYMBOL."""
+        return self._cli_focus or settings.focus_symbol or None
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -139,14 +147,36 @@ class TradingLoop:
     async def stop(self) -> None:
         self._stop.set()
 
+    def request_reconnect(self) -> None:
+        """Reconnect Deriv (new login/account) before the next cycle, now."""
+        self._reconnect_requested = True
+        self._wake.set()
+
+    def wake(self) -> None:
+        self._wake.set()
+
     async def _sleep(self, seconds: float) -> None:
+        self._wake.clear()
+        stop = asyncio.ensure_future(self._stop.wait())
+        wake = asyncio.ensure_future(self._wake.wait())
         try:
-            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
-        except asyncio.TimeoutError:
-            pass
+            await asyncio.wait({stop, wake}, timeout=seconds,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (stop, wake):
+                t.cancel()
 
     # ── one full cycle ───────────────────────────────────────────────────────
     async def run_cycle(self) -> None:
+        if self._reconnect_requested:
+            self._reconnect_requested = False
+            self._publish("reconnect")
+            try:
+                await self.deriv.reconnect()
+            except Exception as exc:  # noqa: BLE001
+                log.error("Reconnect failed: %s", exc)
+            self._live_day = None
+            self.state.start_balance = 0.0
         ctx = MarketContext(timestamp=time.time())
         ctx.currency = self.state.currency
         self.state.decisions = []
@@ -208,6 +238,12 @@ class TradingLoop:
             return
 
         # 9) Execute.
+        if settings.trading_mode is TradingMode.LIVE and \
+                not getattr(self.deriv, "is_authenticated", False):
+            self.state.last_action = ("APPROVED but not placed: LIVE mode needs a "
+                                      "logged-in Deriv account")
+            self._publish("blocked")
+            return
         self._publish("execute")
         quotes = ctx.ticks.get(result.trade["symbol"]) or []
         if quotes:
@@ -245,12 +281,20 @@ class TradingLoop:
                 self._paper_start = real_balance or settings.paper_balance
             # Settle any paper contracts that have reached expiry first.
             await self._settle_paper_positions(ctx)
-            self.state.balance = self._paper_start + self.execution.realized_pnl
-            self.state.daily_pnl = self.execution.realized_pnl
+            self.state.balance = self._paper_start + self.execution.realized_paper
+            self.state.daily_pnl = self.execution.realized_paper
             if not self.state.start_balance:
                 self.state.start_balance = self._paper_start
         elif real_balance is not None:
             self.state.balance = real_balance
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            if self._live_day is None or self._live_day[0] != today:
+                self._live_day = (today, real_balance)
+            # Live daily P/L = change in the real account balance since UTC midnight
+            # (or since this account was selected), so the drawdown guard works.
+            self.state.daily_pnl = real_balance - self._live_day[1]
+            if not self.state.start_balance:
+                self.state.start_balance = real_balance
         ctx.account_balance = self.state.balance
 
         # Open positions snapshot (from our own tracker).

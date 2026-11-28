@@ -1,0 +1,324 @@
+"""
+core.runtime_config
+───────────────────
+Every setting that operates the system, described once (type, range, help) so
+the dashboard can render an editable panel and changes apply *live* — no
+restart — and persist across restarts via core.store.
+
+Precedence: stored dashboard overrides  >  environment / .env  >  code defaults.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Optional
+
+from config import Provider, settings
+from utils.logger import get_logger
+
+log = get_logger(__name__)
+
+
+@dataclass
+class Field:
+    key: str
+    section: str
+    label: str
+    kind: str                       # int | float | str | choice | secret
+    help: str = ""
+    min: Optional[float] = None
+    max: Optional[float] = None
+    choices: List[str] = field(default_factory=list)
+    unit: str = ""
+    getter: Callable[[], Any] = lambda: None
+    setter: Callable[[Any], None] = lambda v: None
+    min_len: int = 0
+
+    @property
+    def secret(self) -> bool:
+        return self.kind == "secret"
+
+    def coerce(self, raw: Any) -> Any:
+        if self.kind == "int":
+            v: Any = int(float(raw))
+        elif self.kind == "float":
+            v = float(raw)
+        elif self.kind == "choice":
+            v = str(raw)
+            if v not in self.choices:
+                raise ValueError(f"must be one of {', '.join(self.choices)}")
+        else:
+            v = str(raw).strip()
+            if self.min_len and v and len(v) < self.min_len:
+                raise ValueError(f"must be at least {self.min_len} characters")
+        if self.kind in ("int", "float"):
+            if self.min is not None and v < self.min:
+                raise ValueError(f"must be ≥ {self.min:g}")
+            if self.max is not None and v > self.max:
+                raise ValueError(f"must be ≤ {self.max:g}")
+        return v
+
+
+def _set(obj: Any, name: str) -> Callable[[Any], None]:
+    return lambda v: object.__setattr__(obj, name, v)
+
+
+def _get(obj: Any, name: str) -> Callable[[], Any]:
+    return lambda: getattr(obj, name)
+
+
+def _sniper_attr(name: str):
+    from agents.squad5_consensus import ExecutionSniper
+    return (lambda: getattr(ExecutionSniper, name),
+            lambda v: setattr(ExecutionSniper, name, v))
+
+
+def _provider_key(p: Provider):
+    def get():
+        return settings.provider(p).api_key
+
+    def set_(v):
+        settings.providers[p] = replace(settings.provider(p), api_key=v)
+    return get, set_
+
+
+def _provider_model(p: Provider, role: str, on_change: Callable[[], None]):
+    def get():
+        return settings.provider(p).models.get(role, "")
+
+    def set_(v):
+        if v:
+            settings.provider(p).models[role] = v
+        on_change()
+    return get, set_
+
+
+class RuntimeConfig:
+    """Registry + apply/persist logic for dashboard-editable settings."""
+
+    def __init__(self, store, router=None) -> None:
+        self.store = store
+        self.router = router
+        self.fields: Dict[str, Field] = {}
+        self._build()
+
+    # ── registry ─────────────────────────────────────────────────────────────
+    def _add(self, **kw) -> None:
+        f = Field(**kw)
+        self.fields[f.key] = f
+
+    def _build(self) -> None:
+        r, c = settings.risk, settings.consensus
+        S = settings
+
+        # Trading
+        self._add(key="focus_symbol", section="Trading", label="Focus symbol",
+                  kind="str", help="Trade only this symbol (e.g. R_75, 1HZ100V). "
+                  "Leave blank to let the 4 scanner agents pick (uses more AI calls).",
+                  getter=_get(S, "focus_symbol"), setter=_set(S, "focus_symbol"))
+        self._add(key="scan_interval_s", section="Trading", label="Cycle interval",
+                  kind="float", unit="s", min=30, max=3600,
+                  help="Seconds between analysis cycles. Each cycle costs ~15 AI calls.",
+                  getter=_get(S, "scan_interval_s"), setter=_set(S, "scan_interval_s"))
+        self._add(key="top_assets_to_analyse", section="Trading",
+                  label="Scanner shortlist size", kind="int", min=1, max=10,
+                  getter=_get(S, "top_assets_to_analyse"),
+                  setter=_set(S, "top_assets_to_analyse"))
+        self._add(key="paper_balance", section="Trading", label="Paper starting balance",
+                  kind="float", min=10, max=10_000_000,
+                  help="Virtual balance for paper mode (applies after a restart).",
+                  getter=_get(S, "paper_balance"), setter=_set(S, "paper_balance"))
+
+        # Risk
+        for key, label, lo, hi, unit, help_ in [
+            ("max_risk_per_trade_pct", "Max risk per trade", 0.1, 10, "%",
+             "Hard cap on any single stake as % of balance."),
+            ("daily_drawdown_limit_pct", "Daily loss limit", 0.5, 50, "%",
+             "Stop trading for the day after losing this % of balance."),
+            ("kelly_fraction_cap", "Kelly fraction cap", 0.01, 1, "",
+             "0.25 = quarter-Kelly. Lower is safer."),
+            ("min_stake", "Minimum stake", 0.35, 1000, "", ""),
+            ("max_stake", "Maximum stake", 0.35, 100_000, "", "Absolute stake ceiling."),
+            ("min_payout_ratio", "Min payout ratio", 0.5, 5, "x",
+             "Veto contracts whose payout/stake is below this."),
+            ("accumulator_growth_min_pct", "Accumulator growth min", 1, 5, "%", ""),
+            ("accumulator_growth_max_pct", "Accumulator growth max", 1, 5, "%", ""),
+        ]:
+            self._add(key=key, section="Risk", label=label, kind="float", min=lo,
+                      max=hi, unit=unit, help=help_, getter=_get(r, key),
+                      setter=_set(r, key))
+        for key, label, lo, hi in [
+            ("max_concurrent_positions", "Max open positions", 1, 20),
+            ("max_correlated_positions", "Max correlated positions", 0, 20),
+            ("multiplier_min", "Multiplier min", 1, 5000),
+            ("multiplier_max", "Multiplier max", 1, 5000),
+        ]:
+            self._add(key=key, section="Risk", label=label, kind="int", min=lo, max=hi,
+                      getter=_get(r, key), setter=_set(r, key))
+
+        # Consensus
+        self._add(key="analytical_confidence_threshold", section="Consensus",
+                  label="Approval threshold", kind="float", unit="%", min=50, max=100,
+                  help="Weighted analyst confidence needed to trade.",
+                  getter=_get(c, "analytical_confidence_threshold"),
+                  setter=_set(c, "analytical_confidence_threshold"))
+        self._add(key="min_quorum", section="Consensus", label="Minimum analyst votes",
+                  kind="int", min=1, max=13, getter=_get(c, "min_quorum"),
+                  setter=_set(c, "min_quorum"))
+        self._add(key="max_execution_latency_ms", section="Consensus",
+                  label="Max Deriv latency", kind="float", unit="ms", min=50, max=5000,
+                  help="Latency monitor vetoes trades above this ping.",
+                  getter=_get(c, "max_execution_latency_ms"),
+                  setter=_set(c, "max_execution_latency_ms"))
+
+        # Execution (Execution Sniper)
+        for key, attr, label, kind, lo, hi, unit, help_ in [
+            ("take_profit_pct", "TAKE_PROFIT_PCT", "Take profit", "float", 0.05, 10, "×stake",
+             "Close live contracts early at this profit (0.6 = +60% of stake)."),
+            ("stop_loss_pct", "STOP_LOSS_PCT", "Stop loss", "float", 0.05, 1, "×stake",
+             "Close live contracts early at this loss (0.8 = −80% of stake)."),
+            ("default_duration", "DEFAULT_DURATION", "Default duration", "int", 1, 3600,
+             "", "Contract length when the strategist doesn't specify one."),
+            ("default_multiplier", "DEFAULT_MULTIPLIER", "Default multiplier", "int", 1,
+             5000, "x", ""),
+            ("default_growth_rate", "DEFAULT_GROWTH_RATE", "Accumulator growth rate",
+             "float", 0.01, 0.05, "", "0.02 = 2% per tick."),
+        ]:
+            g, s_ = _sniper_attr(attr)
+            self._add(key=key, section="Execution", label=label, kind=kind, min=lo,
+                      max=hi, unit=unit, help=help_, getter=g, setter=s_)
+        g, s_ = _sniper_attr("DEFAULT_DURATION_UNIT")
+        self._add(key="default_duration_unit", section="Execution",
+                  label="Default duration unit", kind="choice",
+                  choices=["t", "s", "m", "h", "d"],
+                  help="t=ticks, s=seconds, m=minutes, h=hours, d=days",
+                  getter=g, setter=s_)
+
+        # AI providers
+        for p, label in [(Provider.GROQ, "Groq API key"),
+                         (Provider.GEMINI, "Gemini API key"),
+                         (Provider.NVIDIA, "Nvidia API key")]:
+            g, s_ = _provider_key(p)
+            self._add(key=f"{p.value}_api_key", section="AI providers", label=label,
+                      kind="secret", getter=g, setter=s_,
+                      help="Stored encrypted. Leave blank to keep the current key.")
+        for p, role, label in [
+            (Provider.GROQ, "fast", "Groq fast model"),
+            (Provider.GROQ, "main", "Groq main model"),
+            (Provider.GEMINI, "flash", "Gemini flash model"),
+            (Provider.GEMINI, "pro", "Gemini pro model"),
+            (Provider.NVIDIA, "heavy", "Nvidia heavy model"),
+            (Provider.NVIDIA, "nemotron", "Nvidia secondary model"),
+        ]:
+            g, s_ = _provider_model(p, role, self._models_changed)
+            self._add(key=f"{p.value}_model_{role}", section="AI providers",
+                      label=label, kind="str", getter=g, setter=s_,
+                      help="Exact model id. If it's retired the bot picks a "
+                           "replacement automatically.")
+
+        # Deriv
+        self._add(key="deriv_app_id", section="Deriv", label="Deriv App ID",
+                  kind="str", help="From developers.deriv.com → your registered app. "
+                  "Needed for 'Log in with Deriv' (legacy IDs like 1089 don't work).",
+                  getter=_get(settings.deriv, "app_id"),
+                  setter=_set(settings.deriv, "app_id"))
+
+        # Security
+        self._add(key="dashboard_password", section="Security",
+                  label="Dashboard password", kind="secret", min_len=8,
+                  help="Changing it signs out every device. Min 8 characters.",
+                  getter=_get(S, "dashboard_password"),
+                  setter=_set(S, "dashboard_password"))
+
+    def _models_changed(self) -> None:
+        if self.router is not None:
+            self.router._resolved.clear()
+
+    # ── read ─────────────────────────────────────────────────────────────────
+    def describe(self) -> Dict[str, Any]:
+        """Fields grouped by section, with current values (secrets masked)."""
+        sections: Dict[str, List[Dict[str, Any]]] = {}
+        for f in self.fields.values():
+            val = f.getter()
+            entry = {"key": f.key, "label": f.label, "kind": f.kind, "help": f.help,
+                     "min": f.min, "max": f.max, "unit": f.unit,
+                     "choices": f.choices}
+            if f.secret:
+                real = bool(val) and not str(val).lower().startswith(
+                    ("your_", "gsk_your", "nvapi-your"))
+                entry["value"] = ""
+                entry["is_set"] = real
+                entry["preview"] = (f"…{str(val)[-4:]}" if real and len(str(val)) > 8
+                                    else ("set" if real else ""))
+            else:
+                entry["value"] = val
+            sections.setdefault(f.section, []).append(entry)
+        return {"sections": [{"name": k, "fields": v} for k, v in sections.items()],
+                "secrets_persist": self.store.can_store_secrets,
+                "backend": self.store.backend}
+
+    # ── write ────────────────────────────────────────────────────────────────
+    async def update(self, changes: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate all, then apply + persist. Returns {applied, errors}."""
+        errors: Dict[str, str] = {}
+        parsed: Dict[str, Any] = {}
+        for key, raw in changes.items():
+            f = self.fields.get(key)
+            if f is None:
+                errors[key] = "unknown setting"
+                continue
+            if f.secret and (raw is None or str(raw).strip() == ""):
+                continue                              # blank = keep current
+            try:
+                parsed[key] = f.coerce(raw)
+            except (TypeError, ValueError) as exc:
+                errors[key] = str(exc)
+        # Cross-field sanity
+        lo = parsed.get("multiplier_min", settings.risk.multiplier_min)
+        hi = parsed.get("multiplier_max", settings.risk.multiplier_max)
+        if lo > hi:
+            errors["multiplier_min"] = "must be ≤ multiplier max"
+        lo = parsed.get("min_stake", settings.risk.min_stake)
+        hi = parsed.get("max_stake", settings.risk.max_stake)
+        if lo > hi:
+            errors["min_stake"] = "must be ≤ maximum stake"
+        if errors:
+            return {"applied": [], "errors": errors}
+
+        plain = await self.store.get("config")
+        secrets = await self.store.get_secret("config_secrets")
+        for key, val in parsed.items():
+            f = self.fields[key]
+            f.setter(val)
+            if f.secret:
+                secrets[key] = val
+            else:
+                plain[key] = val
+        await self.store.set("config", plain)
+        persisted = True
+        if any(self.fields[k].secret for k in parsed):
+            persisted = await self.store.set_secret("config_secrets", secrets)
+        log.info("Settings updated from dashboard: %s",
+                 ", ".join(k if not self.fields[k].secret else f"{k}=***"
+                           for k in parsed))
+        return {"applied": list(parsed), "errors": {}, "secrets_persisted": persisted}
+
+    async def load(self) -> None:
+        """Apply persisted overrides at startup."""
+        import os
+        plain = await self.store.get("config")
+        secrets = await self.store.get_secret("config_secrets")
+        if os.environ.get("RESET_DASHBOARD_PASSWORD") == "1":
+            secrets.pop("dashboard_password", None)
+        applied = []
+        for key, val in {**plain, **secrets}.items():
+            f = self.fields.get(key)
+            if f is None:
+                continue
+            try:
+                f.setter(f.coerce(val))
+                applied.append(key)
+            except (TypeError, ValueError) as exc:
+                log.warning("Ignoring stored setting %s=%r: %s", key, val, exc)
+        if applied:
+            log.info("Loaded %d saved setting(s) from %s storage.", len(applied),
+                     self.store.backend)

@@ -108,8 +108,11 @@ async def _run(args: argparse.Namespace) -> int:
             # Web dashboard (for cloud hosting). Keep the page up even if the
             # trading loop crashes, and restart the loop with backoff.
             import os
+            from engine.control import Controller
             from engine.web import Dashboard as WebDashboard
-            web_dash = WebDashboard(loop)
+            controller = Controller(loop, router)
+            await controller.startup()        # restore settings + Deriv login first
+            web_dash = WebDashboard(loop, controller)
             port = int(os.environ.get("PORT", "8080"))
 
             async def _loop_forever() -> None:

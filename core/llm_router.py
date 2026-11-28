@@ -584,6 +584,9 @@ class LLMRouter:
         if cached and (cfg.name, cached) not in self._bad_models:
             return cached
         async with self._model_lock:
+            cached = self._resolved.get((cfg.name, key))
+            if cached and (cfg.name, cached) not in self._bad_models:
+                return cached
             configured = cfg.model(key)
             available = await self._list_models(cfg)
             if (not available or configured in available) and \

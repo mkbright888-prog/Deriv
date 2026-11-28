@@ -21,3 +21,6 @@ logs/*.jsonl
 .DS_Store
 .idea/
 .vscode/
+
+# Local persisted dashboard settings / Deriv login
+data/

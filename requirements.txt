@@ -8,6 +8,9 @@ aiohttp>=3.9.0               # Web dashboard server (cloud hosting)
 
 # Config / secrets
 python-dotenv>=1.0.1         # Loads API keys from .env
+cryptography>=42.0.0         # Encrypts saved Deriv login / API keys (dashboard)
+asyncpg>=0.29.0              # Postgres settings store when DATABASE_URL is set
+                             # (both optional on Termux: falls back to a local file)
 
 # Quant / data
 numpy>=1.26.0                # Vectorised indicator math

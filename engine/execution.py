@@ -57,6 +57,8 @@ class Position:
     exit_spot: Optional[float] = None
     closed_time: Optional[float] = None
     estimated: bool = False                  # priced without a live proposal
+    transaction_id: Optional[str] = None     # Deriv's id for the buy (live)
+    account_id: Optional[str] = None         # Deriv account it was placed on
 
     def to_row(self) -> Dict[str, Any]:
         age = (self.closed_time or time.time()) - self.entry_time
@@ -75,6 +77,9 @@ class Position:
                              if self.expiry_time and self.status == "open" else None),
             "exit_reason": self.exit_reason,
             "estimated": self.estimated,
+            "transaction_id": self.transaction_id,
+            "account_id": self.account_id,
+            "full_contract_id": str(self.contract_id),
         }
 
 
@@ -155,7 +160,9 @@ class ExecutionManager:
         self.positions: Dict[str, Position] = {}
         self.closed: List[Position] = []
         self._monitors: Dict[str, asyncio.Task] = {}
-        self.realized_pnl: float = 0.0
+        self.realized_pnl: float = 0.0           # paper + live
+        self.realized_paper: float = 0.0
+        self.realized_live: float = 0.0
 
     @property
     def open_positions(self) -> List[Position]:
@@ -231,6 +238,9 @@ class ExecutionManager:
             payout=_num(proposal.get("payout")),
             expiry_time=now + contract_duration_s(symbol, contract_type, overrides),
             estimated=estimated,
+            transaction_id=(str(receipt["transaction_id"])
+                            if receipt.get("transaction_id") else None),
+            account_id=None if is_paper else getattr(self.deriv, "account_id", None),
         )
         self.positions[contract_id] = pos
         log.info("%s OPENED %s %s stake=%.2f id=%s",
@@ -283,7 +293,12 @@ class ExecutionManager:
         pos.status = "closed"
         pos.profit = profit
         pos.exit_reason = reason
+        pos.closed_time = pos.closed_time or time.time()
         self.realized_pnl += profit
+        if pos.is_paper:
+            self.realized_paper += profit
+        else:
+            self.realized_live += profit
         self.closed.append(pos)
         self.positions.pop(pos.contract_id, None)
         log.info("%s CLOSED %s %s profit=%.2f (%s). Realized P/L=%.2f",

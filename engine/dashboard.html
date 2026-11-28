@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Deriv Swarm</title>
+<style>
+:root{
+  --bg:#f4f5f8;--panel:#ffffff;--ink:#14161c;--muted:#666d7c;--line:#e3e6ec;
+  --up:#0f8a5f;--down:#c8343e;--warn:#a86a00;--accent:#3355d6;--chip:#eef0f5;--onaccent:#fff;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0d1016;--panel:#151a23;--ink:#e8ebf2;--muted:#8a93a6;--line:#232a36;
+  --up:#3fcf8e;--down:#ff6b74;--warn:#f0b44c;--accent:#7b97ff;--chip:#1d2430;--onaccent:#0d1016;}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:10px 16px 40px}
+header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0 10px}
+h1{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em}
+.pill{font-size:12px;font-weight:700;padding:3px 9px;border-radius:999px;background:var(--chip);color:var(--muted);white-space:nowrap}
+.pill.paper{color:var(--up)} .pill.live{color:#fff;background:var(--down)} .pill.real{color:#fff;background:var(--warn)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--muted);display:inline-block}
+.dot.on{background:var(--up)}
+.spacer{flex:1}.small{font-size:12px;color:var(--muted)}
+nav{display:flex;gap:6px;margin:0 0 12px;position:sticky;top:0;background:var(--bg);padding:6px 0;z-index:5}
+nav button{flex:1;font:600 14px/1 inherit;padding:10px 8px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+nav button.on{background:var(--accent);color:var(--onaccent);border-color:var(--accent)}
+.tab{display:none}.tab.on{display:block}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media (min-width:760px){.grid{grid-template-columns:repeat(4,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;min-width:0}
+.kpi .l{font-size:12px;color:var(--muted)} .kpi .v{font-size:21px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi .s{font-size:12px;color:var(--muted);margin-top:2px}
+.up{color:var(--up)} .down{color:var(--down)} .warn{color:var(--warn)}
+section{margin-top:14px} h2{font-size:14px;margin:0 0 8px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.verdict{font-size:16px;font-weight:700}
+.bar{position:relative;height:10px;border-radius:6px;background:var(--chip);margin:10px 0 4px;overflow:hidden}
+.bar i{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:6px}
+.bar b{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--ink)}
+ul.reasons{margin:6px 0 0;padding-left:18px;color:var(--muted);font-size:13px}
+.two{display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+@media (min-width:900px){.two{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
+.two>*,.grid>*{min-width:0}
+.squad{font-size:12px;color:var(--muted);margin:10px 0 4px;font-weight:600}
+details.agent{border-top:1px solid var(--line);padding:7px 0}
+details.agent summary{list-style:none;display:flex;gap:8px;align-items:center;cursor:pointer}
+details.agent summary::-webkit-details-marker{display:none}
+.name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;background:var(--chip);min-width:44px;text-align:center;display:inline-block}
+.badge.yes{color:var(--up)} .badge.no{color:var(--warn)} .badge.veto{color:#fff;background:var(--down)} .badge.abs{color:var(--muted)}
+.badge.live{color:#fff;background:var(--down)} .badge.real{color:#fff;background:var(--warn)} .badge.demo{color:var(--up)}
+.conf{width:34px;text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
+.dir{width:72px;font-size:12px;color:var(--muted);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.why{font-size:13px;color:var(--muted);padding:6px 0 2px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line);white-space:nowrap} th{color:var(--muted);font-weight:600;font-size:12px}
+td.r,th.r{text-align:right}
+.empty{color:var(--muted);font-size:13px;padding:4px 0}
+.log{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.log .WARNING{color:var(--warn)} .log .ERROR,.log .CRITICAL{color:var(--down)}
+.banner{border-radius:10px;padding:10px 12px;margin-bottom:10px;display:none;font-size:14px}
+.banner.err{background:var(--down);color:#fff} .banner.ok{background:var(--up);color:#fff}
+button.btn{font:600 14px/1 inherit;padding:11px 14px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--onaccent)}
+button.danger{background:var(--down);border-color:var(--down);color:#fff}
+button.block{width:100%}
+button:disabled{opacity:.5}
+input,select{font:16px/1.3 inherit;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%}
+input:focus,select:focus{outline:none;border-color:var(--accent)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row>input{flex:1;min-width:160px}
+.acct{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px}
+.acct.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.acct .bal{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums}
+.acct .grow{flex:1;min-width:0}
+code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10px;font-size:13px;word-break:break-all;margin:6px 0}
+.field{padding:10px 0;border-top:1px solid var(--line)}
+.field:first-of-type{border-top:0}
+.field label{display:block;font-weight:600;font-size:14px;margin-bottom:5px}
+.field .help{font-size:12px;color:var(--muted);margin-top:4px}
+.field .ferr{font-size:12px;color:var(--down);margin-top:4px}
+.unitwrap{display:flex;gap:6px;align-items:center}.unitwrap span{font-size:13px;color:var(--muted);white-space:nowrap}
+.savebar{position:sticky;bottom:0;background:var(--bg);padding:10px 0;margin-top:10px}
+.modebox{display:grid;gap:8px}
+.big{font-size:20px;font-weight:700}
+</style></head>
+<body><div class="wrap">
+<div id="banner" class="banner"></div>
+<header>
+  <span id="dot" class="dot"></span><h1>Deriv Swarm</h1>
+  <span id="mode" class="pill">—</span><span id="acctpill" class="pill">—</span>
+  <span class="spacer"></span><span id="upd" class="small">connecting…</span>
+</header>
+<nav>
+  <button data-tab="overview" class="on">Overview</button>
+  <button data-tab="account">Account</button>
+  <button data-tab="settings">Settings</button>
+</nav>
+
+<!-- ═════════════════════ OVERVIEW ═════════════════════ -->
+<div id="tab-overview" class="tab on">
+<div class="grid">
+  <div class="card kpi"><div class="l" id="ball">Balance</div><div class="v" id="bal">—</div><div class="s" id="bals">—</div></div>
+  <div class="card kpi"><div class="l">Realized P/L</div><div class="v" id="pnl">—</div><div class="s" id="pnls">—</div></div>
+  <div class="card kpi"><div class="l">Trades</div><div class="v" id="trd">—</div><div class="s" id="trds">—</div></div>
+  <div class="card kpi"><div class="l">Cycle</div><div class="v" id="cyc">—</div><div class="s" id="cycs">—</div></div>
+</div>
+<section class="card"><h2>Consensus</h2>
+  <div id="verdict" class="verdict">Waiting for the first cycle…</div>
+  <div class="bar"><i id="wbar" style="width:0"></i><b id="tmark" style="left:85%"></b></div>
+  <div class="small" id="wtxt"></div>
+  <ul class="reasons" id="reasons"></ul>
+  <div class="small" style="margin-top:8px" id="last"></div>
+</section>
+<div class="two">
+<section class="card"><h2>20-agent vote board</h2><div id="votes" class="empty">No votes yet.</div></section>
+<div>
+<section class="card"><h2>Open positions</h2><div id="pos"></div></section>
+<section class="card"><h2>Bot trades</h2><div id="recent"></div></section>
+<section class="card"><h2>AI providers</h2><div id="llm"></div></section>
+</div></div>
+<section class="card"><h2>Log</h2><div id="log" class="log"></div></section>
+</div>
+
+<!-- ═════════════════════ ACCOUNT ═════════════════════ -->
+<div id="tab-account" class="tab">
+<section class="card" style="margin-top:0"><h2>Deriv login</h2>
+  <div id="loginState" class="small">Loading…</div>
+  <div id="loginForm" style="display:none">
+    <p class="small" style="margin:6px 0 10px">Log in on Deriv's own page — your Deriv password never touches this server.</p>
+    <label class="small" for="appid">Your Deriv App ID</label>
+    <div class="row" style="margin:4px 0 10px"><input id="appid" inputmode="numeric" placeholder="e.g. 12345" autocomplete="off"></div>
+    <button class="btn primary block" id="btnOauth">Log in with Deriv</button>
+    <details style="margin-top:12px"><summary class="small">First time? How to get an App ID</summary>
+      <ol class="small" style="padding-left:18px;margin:8px 0">
+        <li>Open <b>developers.deriv.com</b> → Dashboard → <b>Register application</b>.</li>
+        <li>Choose an <b>OAuth</b> app and tick the <b>trade</b> scope.</li>
+        <li>Paste this as the <b>Redirect URL</b> (exactly):</li>
+      </ol>
+      <code class="copy" id="redir">…</code>
+      <button class="btn" id="btnCopy">Copy redirect URL</button>
+      <p class="small">Then copy the App ID it gives you into the box above.</p>
+    </details>
+    <details style="margin-top:10px"><summary class="small">Use a Personal Access Token instead</summary>
+      <div style="margin-top:8px">
+        <input id="pat" type="password" placeholder="pat_…" autocomplete="off" style="margin-bottom:8px">
+        <input id="patApp" inputmode="numeric" placeholder="App ID of your PAT app" autocomplete="off" style="margin-bottom:8px">
+        <button class="btn block" id="btnPat">Connect with token</button>
+      </div>
+    </details>
+  </div>
+  <div id="loggedIn" style="display:none;margin-top:8px">
+    <button class="btn" id="btnLogout">Log out of Deriv</button>
+  </div>
+</section>
+
+<section class="card" id="acctCard" style="display:none"><h2>Your Deriv accounts</h2>
+  <div id="accts" class="empty">Loading…</div>
+  <div class="small" style="margin-top:8px">The bot trades on the selected account. Selecting an account always switches to paper first.</div>
+</section>
+
+<section class="card" id="modeCard" style="display:none"><h2>Trading mode</h2>
+  <div class="modebox">
+    <div><span class="small">Now:</span> <span id="modeNow" class="big">—</span></div>
+    <div id="modeHint" class="small"></div>
+    <button class="btn block" id="btnPaper">Paper — simulate only, no real orders</button>
+    <div id="liveRealBox" style="display:none">
+      <input id="confirmReal" placeholder='Type REAL to trade with real money' autocomplete="off">
+    </div>
+    <button class="btn primary block" id="btnLive">Go live on selected account</button>
+    <button class="btn danger block" id="btnStop">■ STOP TRADING</button>
+  </div>
+</section>
+
+<section class="card" id="actCard" style="display:none"><h2>On your Deriv account <span class="small" style="text-transform:none" id="actUpd"></span></h2>
+  <div id="actBal" class="big"></div>
+  <h2 style="margin-top:12px">Open contracts (from Deriv)</h2><div id="actOpen"></div>
+  <h2 style="margin-top:12px">Closed trades (Deriv profit table)</h2><div id="actHist"></div>
+  <p class="small">These come straight from Deriv — the same trades you'll see in Deriv's Reports. ✓ = placed by this bot.</p>
+</section>
+</div>
+
+<!-- ═════════════════════ SETTINGS ═════════════════════ -->
+<div id="tab-settings" class="tab">
+  <div id="cfgNote" class="small" style="margin-bottom:8px"></div>
+  <div id="cfg" class="empty">Loading…</div>
+  <div class="savebar"><button class="btn primary block" id="btnSave">Save changes</button></div>
+</div>
+
+<p class="small">Updates every 3 seconds. · <a href="logout" style="color:inherit">Sign out of dashboard</a></p>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const money=(v,c)=>v==null?'—':Number(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})+(c?' '+c:'');
+const signed=v=>v==null?'—':(v>=0?'+':'')+Number(v).toFixed(2);
+const dur=s=>{s=Math.max(0,s|0);const d=s/86400|0,h=(s%86400)/3600|0,m=(s%3600)/60|0;return d?`${d}d ${h}h`:h?`${h}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
+const when=t=>t?new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
+let lastOk=0, tab='overview', ctl=null, timers={};
+
+function banner(msg,kind){const b=$('banner');if(!msg){b.style.display='none';return}
+  b.textContent=msg;b.className='banner '+(kind||'err');b.style.display='block';
+  if(kind==='ok')setTimeout(()=>{if(b.textContent===msg)b.style.display='none'},6000);window.scrollTo(0,0)}
+
+async function api(path,opts={}){
+  const o={credentials:'same-origin',cache:'no-store',headers:{}};
+  if(opts.body!==undefined){o.method='POST';o.headers['Content-Type']='application/json';o.headers['X-Swarm']='1';o.body=JSON.stringify(opts.body)}
+  const r=await fetch(path,o);
+  if(r.status===401){location.href='login';throw new Error('login required')}
+  let j={};try{j=await r.json()}catch(e){}
+  if(!r.ok&&j.ok===undefined)throw new Error('HTTP '+r.status);
+  return j;
+}
+
+function table(rows,cols){
+  if(!rows||!rows.length)return el('div','empty','None.');
+  const w=el('div','tablewrap'),t=el('table'),hd=el('tr');w.appendChild(t);
+  cols.forEach(c=>hd.appendChild(el('th',c.r?'r':'',c.h)));
+  const th=el('thead');th.appendChild(hd);t.appendChild(th);const tb=el('tbody');
+  rows.forEach(r=>{const tr=el('tr');cols.forEach(c=>{const v=c.f(r);const td=el('td',c.r?'r':'');
+    if(v instanceof Node)td.appendChild(v);else td.textContent=v==null?'—':v;tr.appendChild(td)});tb.appendChild(tr)});
+  t.appendChild(tb);return w;
+}
+const pl=v=>el('span',v>0?'up':v<0?'down':'',signed(v));
+
+/* ── tabs ── */
+function showTab(name){
+  tab=name;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===name));
+  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='tab-'+name));
+  if(name==='account'){loadControl(true)}
+  if(name==='settings'){loadConfig()}
+}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+
+/* ── overview ── */
+function header(d){
+  $('dot').className='dot'+(d.running?' on':'');
+  const m=$('mode');m.textContent=d.mode==='live'?'● LIVE':'PAPER';m.className='pill '+(d.mode==='live'?'live':'paper');
+  const c=d.control,a=$('acctpill');
+  if(c&&c.connected_account_id){a.textContent=(c.channel||'').toUpperCase()+' '+c.connected_account_id;a.className='pill'+(c.channel==='real'?' real':'')}
+  else{a.textContent='public data';a.className='pill'}
+}
+function render(d){
+  header(d);
+  $('ball').textContent=d.mode==='live'?'Deriv balance':'Paper balance';
+  $('bal').textContent=money(d.balance,d.currency);
+  $('bals').textContent='started '+money(d.start_balance);
+  const p=$('pnl');p.textContent=signed(d.realized_pnl);p.className='v '+(d.realized_pnl>0?'up':d.realized_pnl<0?'down':'');
+  const ret=d.start_balance?((d.balance-d.start_balance)/d.start_balance*100):0;
+  $('pnls').textContent=(ret>=0?'+':'')+ret.toFixed(2)+'% since start';
+  const t=d.trades;$('trd').textContent=t.total;
+  $('trds').textContent=t.total?`${t.wins}W / ${t.losses}L · ${Math.round(t.wins/t.total*100)}% · ${t.open} open`:`${t.open} open`;
+  $('cyc').textContent='#'+d.cycle;
+  $('cycs').textContent=`${d.phase} · every ${d.scan_interval_s}s · up ${dur(d.uptime_s)} · ${d.ping_ms??'—'}ms`;
+  const c=d.consensus;
+  if(c){const v=$('verdict');v.textContent=c.headline;v.className='verdict '+(c.approved?'up':'down');
+    $('wbar').style.width=Math.min(100,c.weighted||0)+'%';$('tmark').style.left=c.threshold+'%';
+    const tl=c.tally||{};
+    $('wtxt').textContent=`Weighted ${c.weighted??0}% (needs ≥${c.threshold}%) · ${tl.analytical_approving??0}/${tl.analytical_total??0} analysts approve`+(c.vetoes&&c.vetoes.length?` · vetoes: ${c.vetoes.join(', ')}`:'');
+    $('reasons').replaceChildren(...(c.reasons||[]).map(r=>el('li',null,r)))}
+  $('last').textContent=(d.focus?`Focus: ${d.focus} · `:'')+`Last action: ${d.last_action||'—'}`;
+  const box=$('votes');
+  if(d.decisions.length){box.className='';const frag=document.createDocumentFragment();let sq=0;
+    const names={1:'Squad 1 · Scanners',2:'Squad 2 · Analysts',3:'Squad 3 · Contract strategists',4:'Squad 4 · Risk & defense',5:'Squad 5 · Consensus & execution'};
+    d.decisions.forEach(a=>{if(a.squad!==sq){sq=a.squad;frag.appendChild(el('div','squad',names[sq]||('Squad '+sq)))}
+      const det=el('details','agent'),sum=el('summary');let b='abs',bt='—';
+      if(a.vetoes){b='veto';bt='VETO'}else if(a.approval){b='yes';bt='YES'}else if(!a.error){b='no';bt='NO'}
+      sum.append(el('span','name',a.name||a.agent_id),el('span','badge '+b,bt),el('span','conf',Math.round(a.confidence)),el('span','dir',a.recommended_contract||''));
+      det.append(sum,el('div','why',(a.reasoning||'')+(a.provider?`  — ${a.provider}`:'')));frag.appendChild(det)});
+    box.replaceChildren(frag)}
+  const kind=r=>el('span','badge '+(r.paper?'':'live'),r.paper?'PAPER':'LIVE');
+  $('pos').replaceChildren(table(d.positions,[{h:'',f:kind},{h:'Type',f:r=>r.type+' '+r.symbol},
+    {h:'Stake',r:1,f:r=>money(r.stake)},{h:'Ends',r:1,f:r=>r.expires_in_s!=null?r.expires_in_s+'s':'—'},
+    {h:'Deriv ID',f:r=>r.paper?'—':r.full_contract_id}]));
+  $('recent').replaceChildren(table(d.recent,[{h:'',f:kind},{h:'Type',f:r=>r.type},{h:'Stake',r:1,f:r=>money(r.stake)},
+    {h:'P/L',r:1,f:r=>pl(r.profit)},{h:'Deriv ID',f:r=>r.paper?'—':r.full_contract_id}]));
+  const llm=Object.entries(d.llm||{}).map(([k,v])=>({k,...v}));
+  $('llm').replaceChildren(table(llm,[{h:'Provider',f:r=>r.k},
+    {h:'State',f:r=>el('span',!r.enabled?'':r.in_cooldown?'down':'up',!r.enabled?'no key':r.in_cooldown?'cooldown':'ready')},
+    {h:'Model',f:r=>(r.models&&r.models[0])||'—'},{h:'Calls',r:1,f:r=>r.total_calls??0},{h:'Fails',r:1,f:r=>r.total_failures??0}]));
+  const lg=$('log'),atBottom=lg.scrollHeight-lg.scrollTop-lg.clientHeight<30;
+  lg.replaceChildren(...d.logs.map(l=>{const s=el('div',l.level);s.textContent=new Date(l.t*1000).toLocaleTimeString()+'  '+l.msg;return s}));
+  if(atBottom)lg.scrollTop=lg.scrollHeight;
+  if(d.control){ctl=d.control;if(tab==='account')renderControl()}
+}
+async function tick(){
+  try{const r=await fetch('api/state',{cache:'no-store',credentials:'same-origin'});
+    if(r.status===401){location.href='login';return}
+    if(!r.ok)throw new Error('HTTP '+r.status);render(await r.json());lastOk=Date.now()}
+  catch(e){if(!lastOk||Date.now()-lastOk>10000)banner('Connection problem: '+e.message+' — retrying…')}
+  $('upd').textContent=lastOk?'updated '+Math.round((Date.now()-lastOk)/1000)+'s ago':'connecting…';
+}
+
+/* ── account ── */
+let redirectUri='',accountsCache=null,lastAcctLoad=0,lastAct=0;
+async function loadControl(force){
+  try{const j=await api('api/control');ctl=j.status;redirectUri=j.redirect_uri;$('redir').textContent=redirectUri;renderControl();
+    if(ctl.logged_in&&(force||Date.now()-lastAcctLoad>20000))loadAccounts();
+    if(ctl.connected_account_id&&(force||Date.now()-lastAct>15000))loadActivity()}catch(e){}
+}
+function renderControl(){
+  if(!ctl)return;
+  const ls=$('loginState');
+  if(ctl.logged_in){
+    ls.textContent=`✓ Logged in to Deriv (${ctl.login_kind==='oauth'?'Deriv login':'access token'})`+
+      (ctl.expires_in_s!=null?` · expires in ${dur(ctl.expires_in_s)}`:'')+(ctl.auth_error?' · ⚠ '+ctl.auth_error:'');
+    ls.className=ctl.auth_error?'warn':'up';
+    $('loginForm').style.display='none';$('loggedIn').style.display='block';
+    $('acctCard').style.display='block';$('modeCard').style.display='block';
+  }else{
+    ls.textContent=ctl.auth_error?'⚠ '+ctl.auth_error:'Not logged in — the bot is using public market data (paper trading only).';
+    ls.className=ctl.auth_error?'warn':'small';
+    $('loginForm').style.display='block';$('loggedIn').style.display='none';
+    $('acctCard').style.display='none';$('modeCard').style.display='none';$('actCard').style.display='none';
+    if(!$('appid').value&&ctl.app_id&&ctl.app_id!=='1089')$('appid').value=ctl.app_id;
+  }
+  const live=ctl.mode==='live';
+  $('modeNow').textContent=live?`● LIVE on ${(ctl.channel||'').toUpperCase()} ${ctl.connected_account_id||''}`:'PAPER (simulation)';
+  $('modeNow').className='big '+(live?'down':'up');
+  const sel=(accountsCache||[]).find(a=>a.selected)||{};
+  const real=sel.account_type==='real';
+  $('liveRealBox').style.display=(real&&!live)?'block':'none';
+  $('btnLive').textContent=real?'⚠ Go LIVE with REAL money':'Go live on DEMO account';
+  $('btnLive').className='btn block '+(real?'danger':'primary');
+  $('btnLive').disabled=live||!ctl.connected_account_id||ctl.connected_account_id!==ctl.selected_account_id;
+  $('modeHint').textContent=!ctl.connected_account_id?'Connecting to your account…':
+    ctl.connected_account_id!==ctl.selected_account_id?'Switching to the selected account…':
+    live?'Real orders are being sent to Deriv. Risk limits from Settings apply.':
+    real?'Selected account uses REAL money.':'Selected account is a DEMO (virtual money) account.';
+  $('btnPaper').disabled=!live;
+}
+async function loadAccounts(){
+  lastAcctLoad=Date.now();const box=$('accts');
+  const j=await api('api/deriv/accounts').catch(e=>({ok:false,error:e.message}));
+  if(!j.ok){box.replaceChildren(el('div','empty',j.error||'Could not load accounts'));return}
+  accountsCache=j.result;
+  if(!accountsCache.length){box.replaceChildren(el('div','empty','No Options accounts found on this login.'));return}
+  box.replaceChildren(...accountsCache.map(a=>{
+    const row=el('div','acct'+(a.selected?' sel':''));
+    const g=el('div','grow');
+    g.append(el('span','badge '+(a.account_type==='real'?'real':'demo'),(a.account_type||'?').toUpperCase()),
+      el('div','small',a.account_id+(a.status&&a.status!=='active'?' · '+a.status:'')),el('div','bal',money(a.balance,a.currency)));
+    row.appendChild(g);
+    if(a.selected)row.appendChild(el('span','small',a.connected?'✓ in use':'connecting…'));
+    else{const b=el('button','btn','Use this');b.onclick=()=>act('api/deriv/select',{account_id:a.account_id},'Switching to '+a.account_id+'…');row.appendChild(b)}
+    return row}));
+  renderControl();
+}
+async function loadActivity(){
+  lastAct=Date.now();
+  const j=await api('api/deriv/activity').catch(()=>null);if(!j||!j.ok||!j.result.connected){$('actCard').style.display='none';return}
+  const a=j.result;$('actCard').style.display='block';
+  $('actUpd').textContent='· '+(a.account_type||'').toUpperCase()+' '+a.account_id+' · '+new Date().toLocaleTimeString();
+  $('actBal').textContent=a.balance!=null?money(a.balance,a.currency):(a.balance_error||'');
+  const bot=r=>r.by_bot?el('span','up','✓'):'';
+  $('actOpen').replaceChildren(a.open_error?el('div','empty',a.open_error):table(a.open,[{h:'Bot',f:bot},
+    {h:'Contract',f:r=>r.contract_type},{h:'Symbol',f:r=>r.underlying_symbol},{h:'Paid',r:1,f:r=>money(r.buy_price)},
+    {h:'Payout',r:1,f:r=>money(r.payout)},{h:'Deriv ID',f:r=>r.contract_id}]));
+  $('actHist').replaceChildren(a.history_error?el('div','empty',a.history_error):table(a.history,[{h:'Bot',f:bot},
+    {h:'Sold',f:r=>when(r.sell_time)},{h:'Contract',f:r=>r.contract_type},{h:'Paid',r:1,f:r=>money(r.buy_price)},
+    {h:'Got',r:1,f:r=>money(r.sell_price)},{h:'P/L',r:1,f:r=>pl(r.profit)},{h:'Deriv ID',f:r=>r.contract_id}]));
+}
+async function act(path,body,pending){
+  if(pending)banner(pending,'ok');
+  const j=await api(path,{body}).catch(e=>({ok:false,error:e.message}));
+  if(!j.ok){banner(j.error||'Something went wrong');return false}
+  setTimeout(()=>loadControl(true),1500);setTimeout(()=>loadControl(true),6000);return true;
+}
+$('btnOauth').onclick=async()=>{
+  const id=$('appid').value.trim();if(!id){banner('Enter your Deriv App ID first.');return}
+  const j=await api('api/config',{body:{changes:{deriv_app_id:id}}}).catch(e=>({ok:false,error:e.message}));
+  if(!j.ok){banner((j.errors&&Object.values(j.errors)[0])||j.error);return}
+  location.href='deriv/login';
+};
+$('btnCopy').onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(redirectUri).then(()=>banner('Redirect URL copied.','ok'))};
+$('btnPat').onclick=async()=>{if(await act('api/deriv/pat',{token:$('pat').value,app_id:$('patApp').value},'Checking your token…')){$('pat').value='';banner('Connected to Deriv.','ok')}};
+$('btnLogout').onclick=()=>{if(confirm('Log out of Deriv? Trading returns to paper mode.'))act('api/deriv/logout',{},'Logging out…')};
+$('btnPaper').onclick=()=>act('api/trading/mode',{mode:'paper'},'Switched to paper.');
+$('btnLive').onclick=async()=>{
+  const sel=(accountsCache||[]).find(a=>a.selected)||{};const real=sel.account_type==='real';
+  if(!confirm(real?'Trade with REAL MONEY on '+sel.account_id+'? Losses are real.':'Place real orders on your DEMO account '+sel.account_id+'?'))return;
+  if(await act('api/trading/mode',{mode:'live',confirm:$('confirmReal').value},'Going live…')){$('confirmReal').value='';banner('Live trading enabled.','ok')}
+};
+$('btnStop').onclick=()=>act('api/trading/stop',{},'Stopped — paper mode.');
+
+/* ── settings ── */
+let cfgOrig={};
+async function loadConfig(){
+  const j=await api('api/config').catch(e=>({ok:false,error:e.message}));
+  if(!j.ok){$('cfg').textContent=j.error;return}
+  const c=j.config;cfgOrig={};
+  $('cfgNote').textContent=(c.backend==='postgres'?'Saved to your database — changes survive restarts.':'Saved on this server.')+
+    (c.secrets_persist?'':' ⚠ Secrets can\'t be stored (no SECRET_KEY) — keys stay only until restart.');
+  const frag=document.createDocumentFragment();
+  c.sections.forEach(s=>{const card=el('section','card');card.appendChild(el('h2',null,s.name));
+    s.fields.forEach(f=>{
+      const w=el('div','field');const id='f_'+f.key;const lab=el('label',null,f.label);lab.htmlFor=id;w.appendChild(lab);
+      let inp;
+      if(f.kind==='choice'){inp=el('select');f.choices.forEach(o=>{const op=el('option',null,o);op.value=o;inp.appendChild(op)});inp.value=f.value}
+      else{inp=el('input');inp.autocomplete='off';
+        if(f.kind==='int'||f.kind==='float'){inp.type='number';inp.inputMode='decimal';inp.step=f.kind==='int'?'1':'any';if(f.min!=null)inp.min=f.min;if(f.max!=null)inp.max=f.max;inp.value=f.value}
+        else if(f.kind==='secret'){inp.type='password';inp.placeholder=f.is_set?`set (${f.preview}) — leave blank to keep`:'not set'}
+        else{inp.value=f.value??''}}
+      inp.id=id;inp.dataset.key=f.key;cfgOrig[f.key]=f.kind==='secret'?'':String(inp.value);
+      if(f.unit){const u=el('div','unitwrap');u.append(inp,el('span',null,f.unit));w.appendChild(u)}else w.appendChild(inp);
+      const range=(f.min!=null||f.max!=null)?` (${f.min??''}–${f.max??''})`:'';
+      if(f.help||range)w.appendChild(el('div','help',(f.help||'')+range));
+      w.appendChild(el('div','ferr'));card.appendChild(w)});
+    frag.appendChild(card)});
+  $('cfg').className='';$('cfg').replaceChildren(frag);
+}
+$('btnSave').onclick=async()=>{
+  const changes={};document.querySelectorAll('#cfg [data-key]').forEach(i=>{if(String(i.value)!==cfgOrig[i.dataset.key])changes[i.dataset.key]=i.value});
+  document.querySelectorAll('#cfg .ferr').forEach(e=>e.textContent='');
+  if(!Object.keys(changes).length){banner('Nothing changed.','ok');return}
+  const j=await api('api/config',{body:{changes}}).catch(e=>({ok:false,error:e.message}));
+  if(!j.ok){banner(j.error||'Not saved');Object.entries(j.errors||{}).forEach(([k,m])=>{const i=$('f_'+k);if(i)i.closest('.field').querySelector('.ferr').textContent=m});return}
+  banner(`Saved ${j.applied.length} setting(s) — applied immediately.`+(j.secrets_persisted===false?' (keys kept until restart only)':''),'ok');
+  if(changes.dashboard_password){setTimeout(()=>location.href='login',1500);return}
+  loadConfig();
+};
+
+/* ── boot ── */
+const qs=new URLSearchParams(location.search);
+if(qs.get('err'))banner(qs.get('err'));else if(qs.get('msg'))banner(qs.get('msg'),'ok');
+if(qs.get('tab'))showTab(qs.get('tab'));
+if(qs.toString())history.replaceState(null,'',location.pathname);
+tick();setInterval(tick,3000);
+setInterval(()=>{if(tab==='account')loadControl(false)},5000);
+</script></body></html>

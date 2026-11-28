@@ -152,6 +152,14 @@ class DerivClient:
         self.endpoint = endpoint or cfg.public_ws_url
         self.api_token = api_token or cfg.api_token
         self._cfg = cfg
+        # Credentials can be set at runtime from the dashboard (OAuth/PAT).
+        from core.deriv_auth import DerivCredentials
+        self.creds: Optional[DerivCredentials] = None
+        if self.api_token and self.app_id and not self.api_token.lower().startswith("your_"):
+            self.creds = DerivCredentials(kind="pat", token=self.api_token,
+                                          app_id=str(self.app_id))
+        self.selected_account_id: Optional[str] = None
+        self.auth_error: str = ""
         # Which channel we're on: "public" (market data only) or "demo"/"real".
         self.channel: str = "public"
         self.account_id: Optional[str] = None
@@ -198,13 +206,39 @@ class DerivClient:
             await self._open_socket()
 
     # ── REST (accounts + one-time WebSocket URL) ─────────────────────────────
+    @property
+    def has_credentials(self) -> bool:
+        return self.creds is not None and not self.creds.expired
+
+    def set_credentials(self, creds) -> None:
+        self.creds = creds
+        self.api_token = creds.token
+        self.app_id = creds.app_id
+        self.accounts = []
+        self.auth_error = ""
+
+    def clear_credentials(self) -> None:
+        self.creds = None
+        self.api_token = ""
+        self.accounts = []
+        self.account_id = None
+        self.selected_account_id = None
+
+    async def reconnect(self) -> None:
+        """Drop the socket and reconnect (fresh OTP / new account / public)."""
+        await self.close()
+        await self.connect()
+
     def _rest_headers(self) -> Dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.api_token}",
-            "Deriv-App-ID": str(self.app_id),
+        h = {
+            "Authorization": f"Bearer {self.creds.token if self.creds else ''}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        # Deriv-App-ID is required for PATs, not for OAuth tokens.
+        if self.creds and self.creds.kind == "pat":
+            h["Deriv-App-ID"] = str(self.creds.app_id)
+        return h
 
     async def _rest(self, method: str, path: str) -> Dict[str, Any]:
         import httpx
@@ -215,6 +249,9 @@ class DerivClient:
             body = resp.json()
         except ValueError:
             body = {}
+        if resp.status_code in (401, 403):
+            self.auth_error = (f"Deriv rejected the login (HTTP {resp.status_code}). "
+                               "Log in again.")
         if resp.status_code >= 400:
             errs = body.get("errors") or [{}]
             err = errs[0] if isinstance(errs, list) and errs else {}
@@ -231,6 +268,10 @@ class DerivClient:
     def _choose_account(self) -> Optional[Dict[str, Any]]:
         want = self._cfg.account_type
         active = [a for a in self.accounts if a.get("status", "active") == "active"]
+        if self.selected_account_id:
+            for a in active:
+                if a.get("account_id") == self.selected_account_id:
+                    return a
         for a in active:
             if a.get("account_type") == want:
                 return a
@@ -242,12 +283,14 @@ class DerivClient:
         and return its single-use WebSocket URL. Otherwise (or on any failure)
         fall back to the public market-data channel.
         """
-        if not self._cfg.has_account_credentials:
+        if not self.has_credentials:
+            if self.creds is not None and self.creds.expired:
+                self.auth_error = "Your Deriv login has expired — log in again."
             self.channel = "public"
+            self.account_id = None
             return self._cfg.public_ws_url
         try:
-            if not self.accounts:
-                await self.fetch_accounts()
+            await self.fetch_accounts()              # fresh balances every connect
             acct = self._choose_account()
             if not acct:
                 raise DerivError("AccountNotFound", "no active Options account found")
@@ -263,11 +306,15 @@ class DerivClient:
             self.channel = acct.get("account_type", "demo")
             log.info("Using %s account %s (balance %.2f %s).", self.channel,
                      self.account_id, self.balance, self.currency)
+            self.auth_error = ""
             return url
         except Exception as exc:  # noqa: BLE001
             log.error("Account login failed (%s) — falling back to PUBLIC market "
                       "data only (paper trading still works).", exc)
+            if not self.auth_error:
+                self.auth_error = f"Couldn't open your Deriv account: {exc}"
             self.channel = "public"
+            self.account_id = None
             return self._cfg.public_ws_url
 
     async def _open_socket(self) -> None:
