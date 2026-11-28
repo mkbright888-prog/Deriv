@@ -160,8 +160,10 @@ async def _run():
         r = await c.get("/deriv/callback?code=GOODCODE&state=forged", allow_redirects=False)
         check("forged/expired state rejected", "err=" in r.headers["Location"]
               and not deriv.has_credentials)
+        ctl.pending._items.clear()          # simulate a server restart mid-login
         r = await c.get(f"/deriv/callback?code=GOODCODE&state={q['state']}", allow_redirects=False)
-        check("valid callback logs in", deriv.has_credentials and "msg=" in r.headers["Location"])
+        check("login survives a restart mid-login (state in store)",
+              deriv.has_credentials and "msg=" in r.headers["Location"])
         check("demo account selected by default", deriv.selected_account_id == "DOT900001")
         check("still in PAPER after login", settings.trading_mode is TradingMode.PAPER)
         r = await c.get(f"/deriv/callback?code=GOODCODE&state={q['state']}", allow_redirects=False)

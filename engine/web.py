@@ -217,7 +217,7 @@ class Dashboard:
     async def _deriv_login(self, request: web.Request) -> web.Response:
         from engine.control import ControlError
         try:
-            url = self._need_ctl().oauth_start(self._redirect_uri(request))
+            url = await self._need_ctl().oauth_start(self._redirect_uri(request))
         except ControlError as exc:
             raise web.HTTPFound("/?tab=account&err=" + _q(str(exc)))
         raise web.HTTPFound(url)

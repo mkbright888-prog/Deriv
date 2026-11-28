@@ -71,18 +71,36 @@ class Controller:
         })
 
     # ── login ────────────────────────────────────────────────────────────────
-    def oauth_start(self, redirect_uri: str) -> str:
+    async def oauth_start(self, redirect_uri: str) -> str:
         app_id = str(settings.deriv.app_id or "").strip()
         if not app_id or app_id == "1089":
-            raise ControlError("Set your Deriv App ID first (Settings → Deriv). "
-                               "Register an app on developers.deriv.com.")
+            raise ControlError("Paste your Deriv App ID below first, then tap "
+                               "'Log in with Deriv'.")
         state, challenge = self.pending.new(app_id)
+        # Also keep it in the (encrypted) store so a server restart in the middle
+        # of logging in doesn't break the login.
+        verifier, _ = self.pending._items[state][:2]
+        saved = await self.store.get_secret("oauth_pending")
+        cutoff = time.time() - self.pending.ttl
+        saved = {k: v for k, v in saved.items() if v.get("ts", 0) > cutoff}
+        saved[state] = {"verifier": verifier, "app_id": app_id, "ts": time.time()}
+        await self.store.set_secret("oauth_pending", saved)
         return build_authorize_url(app_id, redirect_uri, state, challenge)
 
     async def oauth_callback(self, code: str, state: str, redirect_uri: str) -> None:
         item = self.pending.take(state)
+        saved = await self.store.get_secret("oauth_pending")
+        entry = saved.pop(state, None) if state else None
+        if saved is not None:
+            await self.store.set_secret("oauth_pending", saved or None)
+        if item is None and entry and entry.get("ts", 0) > time.time() - self.pending.ttl:
+            item = (entry["verifier"], entry["app_id"])
         if item is None:
-            raise ControlError("Login link expired or invalid — please try again.")
+            raise ControlError(
+                "Deriv sent you back, but this login wasn't started from this "
+                "dashboard (or it took longer than 10 minutes). Paste your App ID "
+                "below and tap 'Log in with Deriv' to start it from here — don't "
+                "use login/test links on the Deriv developer site.")
         verifier, app_id = item
         try:
             creds = await exchange_code(app_id, code, verifier, redirect_uri)
