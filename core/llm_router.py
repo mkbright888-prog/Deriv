@@ -90,6 +90,24 @@ _PREFS: Dict[Tuple[str, str], List[str]] = {
 }
 
 
+_WAIT_RE = _re.compile(r"try again in\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:([\d.]+)s)?", _re.I)
+
+
+def _quota_wait(status: int, body: str) -> Optional[float]:
+    """Seconds until a spent daily/hourly quota resets, or None if it isn't one."""
+    if status != 429:
+        return None
+    low = body.lower()
+    if not any(x in low for x in ("per day", "tokens per day", "requests per day", "(tpd)",
+                                  "(rpd)", "daily", "quota exceeded", "resource_exhausted")):
+        return None
+    m = _WAIT_RE.search(body)
+    if m and any(m.groups()):
+        h, mi, se = m.groups()
+        return int(h or 0) * 3600 + int(mi or 0) * 60 + float(se or 0) + 30
+    return 3600.0
+
+
 def _pick_model(provider, key: str, available: List[str], bad: set) -> Optional[str]:
     pv = provider.value if hasattr(provider, "value") else str(provider)
     usable = [m for m in available
@@ -252,6 +270,9 @@ class LLMRouter:
         self._bad_models: set = set()          # (provider, model) that 404/410'd
         self._no_json_mode: set = set()        # (provider, model) rejecting json mode
         self._json_strikes: Dict[Tuple[Provider, str], int] = {}  # consecutive non-JSON
+        # Temporarily benched models (daily quota spent, too slow, garbled JSON):
+        # (provider, model) → unix time when it may be tried again.
+        self._benched: Dict[Tuple[Provider, str], float] = {}
         self._model_lock = asyncio.Lock()
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -290,6 +311,17 @@ class LLMRouter:
         )
         return result.data
 
+    def _unusable(self) -> set:
+        now = time.time()
+        return set(self._bad_models) | {k for k, t in self._benched.items() if t > now}
+
+    def _bench(self, provider: Provider, model: str, model_key: str, seconds: float,
+               why: str) -> None:
+        self._benched[(provider, model)] = time.time() + max(60.0, seconds)
+        self._resolved.pop((provider, model_key), None)
+        log.warning("%s/%s benched for %.0f min (%s) — switching to another model.",
+                    provider.value, model, max(60.0, seconds) / 60, why)
+
     async def route_json_full(
         self,
         task: TaskClass,
@@ -325,8 +357,13 @@ class LLMRouter:
 
             # Up to 3 tries on this provider: a retired model or a model that
             # rejects JSON mode is self-healing (pick another / drop json mode).
-            for _ in range(3):
+            tried: set = set()
+            for _ in range(4):
                 model = await self._model_for(cfg, model_key)
+                if model in tried:               # nothing new left on this provider
+                    errors.append(f"{provider.value}: every usable model is benched")
+                    break
+                tried.add(model)
                 try:
                     started = time.perf_counter()
                     text, usage, attempts = await self._call_provider(
@@ -354,6 +391,15 @@ class LLMRouter:
                         log.warning("Model %s is no longer served by %s — "
                                     "switching to another model.", model, provider.value)
                         continue
+                    if getattr(exc, "quota_wait", None) is not None:
+                        self._bench(provider, model, model_key, exc.quota_wait,
+                                    "daily quota used up")
+                        errors.append(f"{provider.value}/{model}: daily quota used up")
+                        continue
+                    if getattr(exc, "slow_model", False):
+                        self._bench(provider, model, model_key, 1800, "timed out twice")
+                        errors.append(f"{provider.value}/{model}: too slow")
+                        continue
                     if (getattr(exc, "json_mode_unsupported", False)
                             and (provider, model) not in self._no_json_mode):
                         self._no_json_mode.add((provider, model))
@@ -367,6 +413,10 @@ class LLMRouter:
                 except ValueError as exc:  # JSON extraction failed
                     strikes = self._json_strikes.get((provider, model), 0) + 1
                     self._json_strikes[(provider, model)] = strikes
+                    if strikes == 1:
+                        self._bench(provider, model, model_key, 3600, "returned non-JSON")
+                        errors.append(f"{provider.value}/{model}: non-JSON")
+                        continue
                     if strikes >= 2:
                         # This model can't follow the JSON format — set it aside
                         # and let discovery pick a different one.
@@ -426,8 +476,10 @@ class LLMRouter:
                 if "timeout" in str(exc).lower():
                     timeouts += 1
                     if timeouts >= 2:          # a slow model rarely gets faster
-                        raise ProviderCallError(cfg.name, f"timed out twice ({exc})",
-                                                retryable=True)
+                        e2 = ProviderCallError(cfg.name, f"timed out twice ({exc})",
+                                               retryable=True)
+                        e2.slow_model = True    # type: ignore[attr-defined]
+                        raise e2
                 delay = self._backoff_delay(cfg, attempt, getattr(exc, "retry_after", None))
                 log.debug("%s attempt %d/%d failed (%s); retry in %.2fs",
                           cfg.name.value, attempt, cfg.max_retries, exc, delay)
@@ -545,7 +597,13 @@ class LLMRouter:
         low = snippet.lower()
         # The endpoint URL is fixed and correct, so a 404/410 from it means the
         # *model* is gone (retired / not on this account).
-        if resp.status_code in (404, 410):
+        quota = _quota_wait(resp.status_code, resp.text)
+        if quota is not None:
+            # A per-day (or per-hour) allowance is spent: retrying this model is
+            # pointless until it resets — another model on the account has its own.
+            err.retryable = False                       # type: ignore[attr-defined]
+            err.quota_wait = quota                      # type: ignore[attr-defined]
+        elif resp.status_code in (404, 410):
             err.model_gone = True                       # type: ignore[attr-defined]
         elif resp.status_code == 400 and ("response_format" in low
                                           or "json_object" in low or "json mode" in low):
@@ -600,20 +658,22 @@ class LLMRouter:
 
     async def _model_for(self, cfg: ProviderConfig, key: str) -> str:
         """The configured model if still served, else the best available match."""
+        bad = self._unusable()
         cached = self._resolved.get((cfg.name, key))
-        if cached and (cfg.name, cached) not in self._bad_models:
+        if cached and (cfg.name, cached) not in bad:
             return cached
         async with self._model_lock:
+            bad = self._unusable()
             cached = self._resolved.get((cfg.name, key))
-            if cached and (cfg.name, cached) not in self._bad_models:
+            if cached and (cfg.name, cached) not in bad:
                 return cached
             configured = cfg.model(key)
             available = await self._list_models(cfg)
             if (not available or configured in available) and \
-                    (cfg.name, configured) not in self._bad_models:
+                    (cfg.name, configured) not in bad:
                 choice = configured
             else:
-                choice = _pick_model(cfg.name, key, available, self._bad_models) \
+                choice = _pick_model(cfg.name, key, available, bad) \
                     or configured
                 if choice != configured:
                     log.warning("%s: '%s' unavailable — using '%s' for %s tasks.",

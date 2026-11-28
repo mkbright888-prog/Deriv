@@ -516,6 +516,14 @@ class TradingLoop:
 
         open_syms = {s["symbol"] for s in ctx.active_symbols
                      if s.get("exchange_is_open") == 1}
+        if settings.war_room and self.war_room is not None:
+            # The War Room trades Digits and Options, which Deriv offers on its
+            # synthetic indices — crypto/forex here are multiplier-only.
+            synth = {s["symbol"] for s in ctx.active_symbols
+                     if s.get("exchange_is_open") == 1 and (
+                         s.get("market") == "synthetic_index"
+                         or str(s.get("symbol", "")).startswith(("R_", "1HZ")))}
+            open_syms = synth or open_syms
         fc = self._focus_cache
         if fc and time.time() - fc[1] < FOCUS_REUSE_S and fc[0] in open_syms:
             ctx.focus_symbol = fc[0]

@@ -112,6 +112,41 @@ async def _run():
               (Provider.NVIDIA, "qwen/qwen3-235b-a22b") in router._no_json_mode
               and r.data["approval"] is True, r.model)
         await client.aclose()
+
+        print("\n== daily quota spent → bench model, switch instantly ==")
+        hits = []
+
+        def quota(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            if url.endswith("/models"):
+                return httpx.Response(200, json={"data": [
+                    {"id": "openai/gpt-oss-20b"}, {"id": "openai/gpt-oss-120b"},
+                    {"id": "llama-3.1-8b-instant"}]})
+            model = json.loads(req.content)["model"]
+            hits.append(model)
+            if model != "llama-3.1-8b-instant":
+                return httpx.Response(429, json={"error": {"message": (
+                    f"Rate limit reached for model `{model}` on tokens per day (TPD): "
+                    "Limit 200000, Used 199296. Please try again in 15m47.376s.")}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": GOOD}}]})
+        prov2 = dict(prov)
+        prov2[Provider.GROQ] = replace(prov[Provider.GROQ], models={"fast": "openai/gpt-oss-20b",
+                                                                    "main": "openai/gpt-oss-120b"})
+        prov2[Provider.NVIDIA] = replace(prov[Provider.NVIDIA], api_key="")
+        object.__setattr__(settings, "providers", prov2)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(quota))
+        router = LLMRouter(http_client=client)
+        r = await router.route_json_full(TaskClass.FAST_MICRO, "sys", "user")
+        check("quota-spent model not retried (one hit each)",
+              hits.count("openai/gpt-oss-20b") == 1, str(hits))
+        check("answered by a model with quota left", r.model == "llama-3.1-8b-instant", r.model)
+        until = router._benched.get((Provider.GROQ, "openai/gpt-oss-20b"), 0) - __import__("time").time()
+        check("benched until the stated reset (~16 min)", 900 < until < 1000, f"{until:.0f}s")
+        hits.clear()
+        await router.route_json_full(TaskClass.FAST_MICRO, "sys", "user")
+        check("next call goes straight to the working model", hits == ["llama-3.1-8b-instant"], str(hits))
+        check("breaker not tripped by quota", not router._health[Provider.GROQ].in_cooldown())
+        await client.aclose()
     finally:
         object.__setattr__(settings, "providers", original)
     print("\n✅ ROUTER SELF-HEALING TEST PASSED")
