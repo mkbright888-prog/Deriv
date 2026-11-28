@@ -43,6 +43,10 @@ def _parse_args() -> argparse.Namespace:
                    help="disable the Rich dashboard; log to stderr instead")
     p.add_argument("--interval", type=float, default=None,
                    help="override scan interval (seconds)")
+    p.add_argument("--login", action="store_true",
+                   help="sign in with Deriv (OAuth) to save a token, then exit")
+    p.add_argument("--setup", action="store_true",
+                   help="open the interactive credential setup, then exit")
     return p.parse_args()
 
 
@@ -119,6 +123,17 @@ async def _run(args: argparse.Namespace) -> int:
 
 def main() -> None:
     args = _parse_args()
+
+    # Credential helpers run and exit before any trading machinery spins up.
+    if args.setup:
+        import configure
+        configure.menu()
+        sys.exit(0)
+    if args.login:
+        import configure
+        configure.cmd_login()
+        sys.exit(0)
+
     _apply_overrides(args)
     try:
         rc = asyncio.run(_run(args))

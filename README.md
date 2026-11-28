@@ -65,6 +65,10 @@ Deriv/
 │   ├── loop.py               # ✅ main scan→analyse→price→defend→decide→trade loop
 │   └── dashboard.py          # ✅ Rich live dashboard (vote board, consensus, P/L)
 │
+├── auth/                     # ✅ credentials
+│   ├── deriv_oauth.py        # ✅ "Sign in with Deriv" OAuth (browser + manual)
+│   └── env_store.py          # ✅ safe, comment-preserving .env read/write
+├── configure.py              # ✅ interactive setup: API keys + Deriv sign-in
 ├── main.py                   # ✅ entrypoint + CLI args + signal handling
 └── logs/
 ```
@@ -76,8 +80,42 @@ Deriv/
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env         # then fill in your keys
+python configure.py          # interactive: enter API keys + sign in with Deriv
 ```
+
+### Where do the API keys go?
+
+All credentials live in a **`.env`** file in this folder (git-ignored). You can
+edit it by hand (`cp .env.example .env`) or let the setup tool write it for you:
+
+```bash
+python configure.py          # menu: keys + Deriv sign-in
+python configure.py status   # show what's configured (secrets masked)
+python configure.py keys     # just the LLM keys (Groq / Gemini / Nvidia)
+```
+
+| Credential | Get it from | `.env` key |
+|---|---|---|
+| Groq | https://console.groq.com/keys | `GROQ_API_KEY` |
+| Gemini | https://aistudio.google.com/app/apikey | `GEMINI_API_KEY` |
+| Nvidia NIM | https://build.nvidia.com/ → *Get API Key* | `NVIDIA_API_KEY` |
+| Deriv | **sign in below**, or paste from https://app.deriv.com/account/api-token | `DERIV_API_TOKEN` |
+
+### Sign in with your Deriv account (OAuth — no manual token)
+
+```bash
+python configure.py login        # opens browser, captures your token
+python main.py --login           # same thing
+python configure.py login --manual   # remote/headless: paste the redirect URL
+```
+
+**One-time Deriv app setup for OAuth:** the public app_id `1089` can't redirect
+to localhost, so create your own free app at
+<https://api.deriv.com/dashboard> and set its **OAuth Redirect URL** to
+`http://localhost:8765/`. `configure.py login` will ask for that app_id, open
+Deriv's login page, catch the redirect, let you pick an account (it recommends
+your **demo** account for safety), and save the token to `.env`. A real-money
+login still leaves `TRADING_MODE=paper` until you deliberately switch it.
 
 ### Verify Phase 1
 
