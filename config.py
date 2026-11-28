@@ -167,8 +167,8 @@ def _build_providers() -> Dict[Provider, ProviderConfig]:
         base_url="https://api.groq.com/openai/v1",
         kind="openai",
         models={
-            "fast": _env("GROQ_MODEL_FAST", "llama-3.1-8b-instant"),
-            "main": _env("GROQ_MODEL_MAIN", "llama-3.3-70b-versatile"),
+            "fast": _env("GROQ_MODEL_FAST", "meta-llama/llama-4-scout-17b-16e-instruct"),
+            "main": _env("GROQ_MODEL_MAIN", "meta-llama/llama-4-maverick-17b-128e-instruct"),
         },
         default_model_key="main",
         timeout_s=20.0,          # speed squad — keep it tight
@@ -179,8 +179,8 @@ def _build_providers() -> Dict[Provider, ProviderConfig]:
         base_url="https://generativelanguage.googleapis.com/v1beta",
         kind="gemini",
         models={
-            "flash": _env("GEMINI_MODEL_FLASH", "gemini-1.5-flash"),
-            "pro": _env("GEMINI_MODEL_PRO", "gemini-1.5-pro"),
+            "flash": _env("GEMINI_MODEL_FLASH", "gemini-2.5-flash"),
+            "pro": _env("GEMINI_MODEL_PRO", "gemini-2.5-pro"),
         },
         default_model_key="flash",
         timeout_s=60.0,          # large context — allow more time
@@ -191,8 +191,8 @@ def _build_providers() -> Dict[Provider, ProviderConfig]:
         base_url="https://integrate.api.nvidia.com/v1",
         kind="openai",
         models={
-            "heavy": _env("NVIDIA_MODEL_HEAVY", "meta/llama-3.1-405b-instruct"),
-            "nemotron": _env("NVIDIA_MODEL_NEMOTRON", "nvidia/llama-3.1-nemotron-70b-instruct"),
+            "heavy": _env("NVIDIA_MODEL_HEAVY", "meta/llama-4-maverick-17b-128e-instruct"),
+            "nemotron": _env("NVIDIA_MODEL_NEMOTRON", "meta/llama-3.3-70b-instruct"),
         },
         default_model_key="nemotron",
         timeout_s=90.0,          # 405B heavy reasoning — generous timeout

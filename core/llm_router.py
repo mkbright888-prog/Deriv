@@ -51,6 +51,64 @@ from utils.logger import get_logger
 
 log = get_logger(__name__)
 
+import re as _re
+
+_THINK_RE = _re.compile(r"<think>.*?</think>", _re.S | _re.I)
+
+# Models that "think" before answering need a larger token budget.
+_REASONING_HINTS = ("gpt-oss", "-r1", "reasoning", "qwen3", "magistral", "o1", "o3",
+                    "thinking", "nemotron-super", "nemotron-ultra")
+
+
+def _is_reasoning(model: str) -> bool:
+    m = model.lower()
+    return any(h in m for h in _REASONING_HINTS)
+
+
+# Not chat models — never pick these.
+_EXCLUDE = ("whisper", "tts", "guard", "embed", "rerank", "speech", "audio", "asr",
+            "safety", "reward", "orpheus", "playai", "parse", "ocr", "clip", "cosmos",
+            "image", "vila", "kosmos", "deplot", "fuyu", "paligemma", "neva",
+            "retriever", "translat", "sdxl", "flux", "bge", "compound", "aqa",
+            "live", "native-audio", "nemoguard", "content-safety", "pii", "vision",
+            "-vl", "visual", "code-gecko", "gemma-3n")
+
+# Preferred model families per (provider, role), best first.
+_PREFS: Dict[Tuple[str, str], List[str]] = {
+    ("groq", "fast"): ["llama-3.1-8b", "instant", "llama-4-scout", "gpt-oss-20b",
+                       "qwen3-32b", "gemma", "gpt-oss-120b"],
+    ("groq", "main"): ["llama-4-maverick", "70b", "kimi-k2", "llama-4-scout",
+                       "gpt-oss-120b", "qwen3-32b", "gpt-oss-20b"],
+    ("nvidia", "heavy"): ["405b", "llama-4-maverick", "deepseek-v3", "kimi-k2",
+                          "qwen3-235b", "gpt-oss-120b", "nemotron-ultra", "70b",
+                          "nemotron-super", "49b"],
+    ("nvidia", "nemotron"): ["llama-3.3-70b", "nemotron-super", "49b", "70b",
+                             "llama-4-scout", "llama-4-maverick", "gpt-oss-20b",
+                             "gpt-oss-120b"],
+    ("gemini", "flash"): ["flash-lite", "flash"],
+    ("gemini", "pro"): ["pro", "flash"],
+}
+
+
+def _pick_model(provider, key: str, available: List[str], bad: set) -> Optional[str]:
+    pv = provider.value if hasattr(provider, "value") else str(provider)
+    usable = [m for m in available
+              if (provider, m) not in bad
+              and not any(x in m.lower() for x in _EXCLUDE)]
+    if not usable:
+        return None
+
+    def rank(m: str):
+        low = m.lower()
+        unstable = any(x in low for x in ("preview", "exp", "-beta", "alpha"))
+        return (unstable, [-ord(c) for c in low])   # stable first, then newest-ish
+
+    for kw in _PREFS.get((pv, key), []):
+        hits = [m for m in usable if kw in m.lower()]
+        if hits:
+            return sorted(hits, key=rank)[0]
+    return sorted(usable, key=rank)[0]
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Errors
@@ -131,7 +189,7 @@ def extract_json(text: str) -> Dict[str, Any]:
     if not text or not text.strip():
         raise ValueError("empty response")
 
-    s = text.strip()
+    s = _THINK_RE.sub("", text).strip()
 
     # 1) straight parse
     try:
@@ -187,6 +245,13 @@ class LLMRouter:
         self._health: Dict[Provider, _ProviderHealth] = {
             p: _ProviderHealth() for p in Provider
         }
+        # Model auto-discovery: providers retire models often, so instead of
+        # trusting hardcoded names we ask each provider what it serves today.
+        self._models: Dict[Provider, Tuple[float, List[str]]] = {}
+        self._resolved: Dict[Tuple[Provider, str], str] = {}
+        self._bad_models: set = set()          # (provider, model) that 404/410'd
+        self._no_json_mode: set = set()        # (provider, model) rejecting json mode
+        self._model_lock = asyncio.Lock()
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def aclose(self) -> None:
@@ -257,37 +322,54 @@ class LLMRouter:
                 errors.append(f"{provider.value}: in cooldown")
                 continue
 
-            model = cfg.model(model_key)
-            try:
-                started = time.perf_counter()
-                text, usage, attempts = await self._call_provider(
-                    cfg, model, system, user,
-                    temperature=temperature, max_tokens=max_tokens,
-                )
-                total_attempts += attempts
-                data = extract_json(text)
-                health.record_success()
-                latency_ms = (time.perf_counter() - started) * 1000.0
-                log.debug(
-                    "route %s → %s/%s ok (%.0fms, %d attempts)",
-                    task.value, provider.value, model, latency_ms, attempts,
-                )
-                return LLMResult(
-                    data=data, provider=provider, model=model,
-                    latency_ms=latency_ms, attempts=total_attempts,
-                    raw_text=text, usage=usage,
-                )
-            except ProviderCallError as exc:
-                health.record_failure(cfg, str(exc))
-                errors.append(str(exc))
-                log.warning("route %s: %s — falling back", task.value, exc)
-                continue
-            except ValueError as exc:  # JSON extraction failed
-                health.record_failure(cfg, f"bad JSON: {exc}")
-                errors.append(f"{provider.value}: unparseable response ({exc})")
-                log.warning("route %s: %s/%s returned non-JSON — falling back",
-                            task.value, provider.value, model)
-                continue
+            # Up to 3 tries on this provider: a retired model or a model that
+            # rejects JSON mode is self-healing (pick another / drop json mode).
+            for _ in range(3):
+                model = await self._model_for(cfg, model_key)
+                try:
+                    started = time.perf_counter()
+                    text, usage, attempts = await self._call_provider(
+                        cfg, model, system, user,
+                        temperature=temperature, max_tokens=max_tokens,
+                    )
+                    total_attempts += attempts
+                    data = extract_json(text)
+                    health.record_success()
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    log.debug(
+                        "route %s → %s/%s ok (%.0fms, %d attempts)",
+                        task.value, provider.value, model, latency_ms, attempts,
+                    )
+                    return LLMResult(
+                        data=data, provider=provider, model=model,
+                        latency_ms=latency_ms, attempts=total_attempts,
+                        raw_text=text, usage=usage,
+                    )
+                except ProviderCallError as exc:
+                    if getattr(exc, "model_gone", False):
+                        self._bad_models.add((provider, model))
+                        self._resolved.pop((provider, model_key), None)
+                        log.warning("Model %s is no longer served by %s — "
+                                    "switching to another model.", model, provider.value)
+                        continue
+                    if (getattr(exc, "json_mode_unsupported", False)
+                            and (provider, model) not in self._no_json_mode):
+                        self._no_json_mode.add((provider, model))
+                        log.info("%s/%s rejects JSON mode — retrying without it.",
+                                 provider.value, model)
+                        continue
+                    health.record_failure(cfg, str(exc))
+                    errors.append(str(exc))
+                    log.warning("route %s: %s — falling back", task.value, exc)
+                    break
+                except ValueError as exc:  # JSON extraction failed
+                    health.record_failure(cfg, f"bad JSON: {exc}")
+                    errors.append(f"{provider.value}: unparseable response ({exc})")
+                    log.warning("route %s: %s/%s returned non-JSON — falling back",
+                                task.value, provider.value, model)
+                    break
+            else:
+                errors.append(f"{provider.value}: no working model found")
 
         raise LLMRouterError(
             f"all providers failed for task {task.value}: " + " | ".join(errors)
@@ -365,10 +447,11 @@ class LLMRouter:
                 {"role": "user", "content": user},
             ],
             "temperature": temperature,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},   # JSON mode
+            "max_tokens": max(max_tokens, 4096) if _is_reasoning(model) else max_tokens,
             "stream": False,
         }
+        if (cfg.name, model) not in self._no_json_mode:
+            payload["response_format"] = {"type": "json_object"}   # JSON mode
         headers = {
             "Authorization": f"Bearer {cfg.api_key}",
             "Content-Type": "application/json",
@@ -439,6 +522,14 @@ class LLMRouter:
         snippet = resp.text[:300].replace("\n", " ")
         err = ProviderCallError(
             cfg.name, f"HTTP {resp.status_code}: {snippet}", retryable=retryable)
+        low = snippet.lower()
+        # The endpoint URL is fixed and correct, so a 404/410 from it means the
+        # *model* is gone (retired / not on this account).
+        if resp.status_code in (404, 410):
+            err.model_gone = True                       # type: ignore[attr-defined]
+        elif resp.status_code == 400 and ("response_format" in low
+                                          or "json_object" in low or "json mode" in low):
+            err.json_mode_unsupported = True            # type: ignore[attr-defined]
         # Attach Retry-After for smarter backoff.
         ra = resp.headers.get("retry-after")
         if ra:
@@ -455,6 +546,61 @@ class LLMRouter:
             raise ProviderCallError(
                 cfg.name, f"non-JSON HTTP body: {exc}", retryable=False)
 
+    # ── model auto-discovery ─────────────────────────────────────────────────
+    async def _list_models(self, cfg: ProviderConfig) -> List[str]:
+        """Model ids this provider currently serves (cached 6 h)."""
+        cached = self._models.get(cfg.name)
+        if cached and time.time() - cached[0] < 6 * 3600:
+            return cached[1]
+        ids: List[str] = []
+        try:
+            if cfg.kind == "openai":
+                r = await self._client.get(
+                    f"{cfg.base_url}/models", timeout=20.0,
+                    headers={"Authorization": f"Bearer {cfg.api_key}"})
+                r.raise_for_status()
+                for m in r.json().get("data", []):
+                    if m.get("active", True) is not False and m.get("id"):
+                        ids.append(m["id"])
+            elif cfg.kind == "gemini":
+                r = await self._client.get(
+                    f"{cfg.base_url}/models", params={"pageSize": 1000}, timeout=20.0,
+                    headers={"x-goog-api-key": cfg.api_key})
+                r.raise_for_status()
+                for m in r.json().get("models", []):
+                    if "generateContent" in (m.get("supportedGenerationMethods") or []):
+                        ids.append(str(m.get("name", "")).removeprefix("models/"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not list %s models (%s) — using configured names.",
+                        cfg.name.value, exc)
+            return []
+        self._models[cfg.name] = (time.time(), ids)
+        log.info("%s serves %d models.", cfg.name.value, len(ids))
+        return ids
+
+    async def _model_for(self, cfg: ProviderConfig, key: str) -> str:
+        """The configured model if still served, else the best available match."""
+        cached = self._resolved.get((cfg.name, key))
+        if cached and (cfg.name, cached) not in self._bad_models:
+            return cached
+        async with self._model_lock:
+            configured = cfg.model(key)
+            available = await self._list_models(cfg)
+            if (not available or configured in available) and \
+                    (cfg.name, configured) not in self._bad_models:
+                choice = configured
+            else:
+                choice = _pick_model(cfg.name, key, available, self._bad_models) \
+                    or configured
+                if choice != configured:
+                    log.warning("%s: '%s' unavailable — using '%s' for %s tasks.",
+                                cfg.name.value, configured, choice, key)
+            self._resolved[(cfg.name, key)] = choice
+            return choice
+
+    def models_in_use(self) -> Dict[str, str]:
+        return {f"{p.value}:{k}": m for (p, k), m in self._resolved.items()}
+
     # ── telemetry ────────────────────────────────────────────────────────────
     def health_snapshot(self) -> Dict[str, Dict[str, Any]]:
         """For the Agent 18 latency/health monitor and the CLI dashboard."""
@@ -468,6 +614,8 @@ class LLMRouter:
                 "total_calls": h.total_calls,
                 "total_failures": h.total_failures,
                 "last_error": h.last_error,
+                "models": sorted({m for (pp, _k), m in self._resolved.items()
+                                  if pp == prov}),
             }
         return out
 
