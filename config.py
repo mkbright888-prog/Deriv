@@ -307,6 +307,9 @@ class Settings:
     live_min_ev_pct: float = _env_float("LIVE_MIN_EV_PCT", 0.5)
     live_min_evidence: int = int(_env_float("LIVE_MIN_EVIDENCE", 20))
     war_room_support_pct: float = _env_float("WAR_ROOM_SUPPORT_PCT", 45.0)
+    # Every cycle sweeps ALL open markets (no AI); each market with a signal gets
+    # its own War Room, up to this many in parallel per cycle.
+    max_war_rooms_per_cycle: int = int(_env_float("MAX_WAR_ROOMS", 3))
 
     # Web dashboard. If set, the dashboard requires this password (HTTP Basic,
     # any username). Strongly recommended whenever the dashboard is public.

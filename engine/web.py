@@ -367,6 +367,8 @@ class Dashboard:
                            "live_min_ev_pct": settings.live_min_ev_pct,
                            "live_min_evidence": settings.live_min_evidence},
                 "session": wr.snapshot() if wr else {},
+                "sessions": wr.sessions_summary() if wr else [],
+                "sweep": wr.sweep_state if wr else {},
                 "evolution": ev.snapshot() if ev else {}}
 
     # ── serve ────────────────────────────────────────────────────────────────

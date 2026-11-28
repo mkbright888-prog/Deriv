@@ -147,6 +147,11 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
   <div class="kv" id="wrKv"></div>
   <div class="small" style="margin-top:8px" id="wrPolicy"></div>
 </section>
+<section class="card"><h2>🌐 All-market sweep</h2>
+  <div class="small" id="swSum">Waiting for the first sweep…</div>
+  <div id="swTable" style="margin-top:8px"></div>
+</section>
+<section class="card"><h2>War Rooms this session</h2><div id="wrSessions" class="empty">—</div></section>
 <div class="two">
 <section class="card"><h2>Floor debate</h2><div id="wrDebate" class="empty">No debate yet.</div></section>
 <div>
@@ -337,7 +342,7 @@ function renderWar(w){
   const o=$('wrOutcome');o.textContent=s.outcome||(s.final?'Deciding…':(s.debate&&s.debate.rationale)||'Waiting for the first War Room session…');
   o.className='verdict '+(s.approved?'up':s.outcome?'down':'');
   const kv=[],add=(k,v)=>kv.push(el('span',null,k),el('span',null,v));
-  if(s.symbol)add('Market',`${s.symbol} · session #${s.cycle} · ${when(s.time)}`);
+  if(s.symbol)add('Market (shown below)',`${s.symbol} · session #${s.cycle} · ${when(s.time)}`);
   if(s.probed!=null)add('Payout probe',`${s.priced}/${s.probed} contracts priced live`);
   if(s.final){const f=s.final;add('Floor pick',`${f.id} ${f.contract} ${JSON.stringify(f.params)} — EV ${pct(f.ev_eff)} (model ${pct(f.ev_model)})${f.exploration?' · exploration':''}`)}
   if(s.macro_risk)add('Macro risk',`${s.macro_risk.level}${(s.macro_risk.reasons||[]).length?' — '+s.macro_risk.reasons.join('; '):''}`);
@@ -347,6 +352,16 @@ function renderWar(w){
   $('wrPolicy').textContent=po.mode==='live'
     ?`LIVE policy: evidence-adjusted EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades (or a digit payout mispricing).`
     :`PAPER policy: may explore down to −${po.exploration_band_pct}% EV at the minimum stake to learn; LIVE will need EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades.`;
+  const sw=w.sweep||{};
+  if(sw.time){$('swSum').textContent=`${sw.markets_open} open markets scanned at once in ${sw.seconds}s · ${sw.markets_priced} priced · ${sw.quotes} live prices · ${when(sw.time)}`;
+    const sig=r=>r.skipped?el('span','small',r.skipped):r.signal==='edge'?el('span','badge yes','EDGE'):r.signal==='explore'?el('span','badge no','explore'):el('span','small','no signal');
+    $('swTable').replaceChildren(table((sw.rows||[]).slice(0,60),[{h:'Market',f:r=>r.symbol},{h:'Signal',f:sig},
+      {h:'Best contract',f:r=>r.best?`${r.best.contract} ${r.best.params.barrier!=null?r.best.params.barrier:''} ${r.best.params.duration||''}${r.best.params.duration_unit||''}`:'—'},
+      {h:'Payout',r:1,f:r=>r.best?r.best.payout_ratio+'x':'—'},{h:'EV',r:1,f:r=>r.best?el('span',r.best.ev_eff>0?'up':'down',pct(r.best.ev_eff)):'—'},
+      {h:'Priced',r:1,f:r=>r.priced!=null?`${r.priced}/${r.probed}`:'—'}]))}
+  const ss=w.sessions||[];
+  if(ss.length){$('wrSessions').className='';$('wrSessions').replaceChildren(table(ss,[{h:'Market',f:r=>r.symbol},{h:'When',f:r=>when(r.time)},
+    {h:'Pick',f:r=>r.pick||'—'},{h:'EV',r:1,f:r=>r.ev_eff==null?'—':pct(r.ev_eff)},{h:'Outcome',f:r=>el('span',r.approved?'up':'',r.outcome)}]))}
   const deb=(s.debate&&s.debate.transcript)||[],db=$('wrDebate');
   if(deb.length){db.className='';db.replaceChildren(...deb.map(m=>{const d=el('div','msg s'+squadOf(m.agent_id)),w=el('div','who',m.speaker);
       if(m.to)w.appendChild(el('span','to',' → '+m.to));d.append(w,el('div','txt',m.text));return d}));

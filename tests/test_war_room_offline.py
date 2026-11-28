@@ -53,6 +53,11 @@ class Deriv(FakeDerivClient):
         prices = [round(1000 + float(x), 2) for x in np.cumsum(rng.normal(0, 0.4, n))]
         return {"history": {"prices": prices, "times": [int(start) + 1 + i for i in range(n)]}}
 
+    async def contracts_for(self, symbol, currency=None, product_type="basic"):
+        return {"available": [{"contract_type": c} for c in (
+            "CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "DIGITEVEN", "DIGITODD",
+            "DIGITOVER", "DIGITUNDER", "DIGITMATCH", "DIGITDIFF", "MULTUP")]}
+
     async def quote_many(self, symbol, candidates, stake=1.0, concurrency=6):
         from agents.veterans import briefs  # noqa: F401
         out = []
@@ -192,7 +197,7 @@ async def _run():
         loop, mem = await make_room(tmp, router, deriv)
         await loop.run_cycle()
         wr = loop.war_room.last
-        check("payout probe priced the candidate book", wr["priced"] >= 20, f"{wr['priced']}/{wr['probed']}")
+        check("payout probe priced the candidate book", wr["priced"] >= 12, f"{wr['priced']}/{wr['probed']}")
         check("shortlist = exploration candidates (fair −5% book, no history)",
               wr["shortlist"] and all(c["exploration"] for c in wr["shortlist"]),
               ", ".join(f"{c['id']} {c['contract']} {c['ev_eff']:+.3f}" for c in wr["shortlist"]))
@@ -254,10 +259,10 @@ async def _run():
         loop2, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv())
         loop2.deriv.is_authenticated = True
         await loop2.run_cycle()
-        w2 = loop2.war_room.last
-        check("LIVE + no proven edge → empty shortlist, no trade",
-              not w2["shortlist"] and not loop2.execution.open_positions,
-              (w2["rejected"][0]["rejected"] if w2["rejected"] else ""))
+        sw2 = loop2.war_room.sweep_state
+        check("LIVE + no proven edge → sweep finds no signal, no War Room, no trade",
+              not any(r.get("signal") for r in sw2["rows"]) and not loop2.war_room.sessions
+              and not loop2.execution.open_positions, loop2.state.last_action)
         loop3, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv(mispriced_even=True))
         ctx = _ctx_for(loop3)
         await loop3._load_market_data(ctx, "R_100")
@@ -277,7 +282,72 @@ async def _run():
     finally:
         object.__setattr__(settings, "trading_mode", saved[0])
         object.__setattr__(settings, "war_room", saved[1])
+    print("\n== all-market sweep → parallel War Rooms ==")
+    await _multi_market(tmp)
     print("\n✅ WAR ROOM TEST PASSED")
+
+
+class MultiDeriv(Deriv):
+    """Six open markets; Deriv misprices DIGITEVEN on two of them (2.10x)."""
+    EDGE = {"R_50", "1HZ100V"}
+
+    async def active_symbols(self, product_type="brief"):
+        return [{"symbol": s, "display_name": s, "market": m, "exchange_is_open": 1, "pip": 0.01}
+                for s, m in (("R_10", "synthetic_index"), ("R_25", "synthetic_index"),
+                             ("R_50", "synthetic_index"), ("R_75", "synthetic_index"),
+                             ("1HZ100V", "synthetic_index"), ("cryBTCUSD", "cryptocurrency"))]
+
+    async def contracts_for(self, symbol, currency=None, product_type="basic"):
+        if symbol.startswith("cry"):
+            return {"available": [{"contract_type": "MULTUP"}, {"contract_type": "MULTDOWN"}]}
+        return await super().contracts_for(symbol)
+
+    async def proposal(self, params, *, subscribe=False):
+        sym = params.get("underlying_symbol") or params.get("symbol")
+        if params.get("contract_type") == "DIGITEVEN" and sym in self.EDGE:
+            stake = float(params.get("amount", 1.0))
+            return {"id": "prop-edge", "ask_price": stake, "payout": round(stake * 2.10, 2),
+                    "spot": 1000.0}
+        return await super().proposal(params)
+
+    async def quote_many(self, symbol, candidates, stake=1.0, concurrency=6):
+        self.mispriced_even = symbol in self.EDGE
+        return await super().quote_many(symbol, candidates, stake, concurrency)
+
+
+async def _multi_market(tmp):
+    saved = settings.trading_mode
+    object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+    try:
+        router, deriv = Router(), MultiDeriv()
+        swarm = build_full_swarm(router)
+        loop = TradingLoop(deriv, router, swarm=swarm)            # no pinned market
+        mem = MemoryDB(database_url="", sqlite_path=tmp / "m2.db", rules_json_path=tmp / "r2.json")
+        await mem.init()
+        loop.war_room = WarRoom(swarm, deriv, router, memory=mem, intel=None)
+        loop.evolution = EvolutionEngine(mem, deriv, router, war_room=loop.war_room)
+        loop._paper_start = 1000.0
+        await loop.run_cycle()
+        sw = loop.war_room.sweep_state
+        rows = {r["symbol"]: r for r in sw["rows"]}
+        check("all 6 open markets swept in one pass", sw["markets_open"] == 6 and len(rows) == 6,
+              f"{sw['markets_priced']} priced, {sw['quotes']} quotes")
+        check("crypto (multipliers only) skipped honestly", "no Digits/Options" in rows["cryBTCUSD"].get("skipped", ""))
+        edge = sorted(s for s, r in rows.items() if r.get("signal") == "edge")
+        check("edge signals found exactly where Deriv misprices", edge == ["1HZ100V", "R_50"], str(edge))
+        check("scanner LLMs not needed (sweep is pure maths)",
+              not any(d.squad == 1 for d in loop.state.decisions))
+        check("a War Room ran for EACH signalling market, in parallel",
+              set(loop.war_room.sessions) == {"1HZ100V", "R_50"} and router.calls["debate"] == 2,
+              str(router.calls))
+        opened = sorted(p.symbol for p in loop.execution.open_positions)
+        check("trades fired on both signalling markets", opened == ["1HZ100V", "R_50"],
+              f"{opened} — {loop.state.last_action[:160]}")
+        check("…proven edge sized by Kelly, not the exploration minimum",
+              all(p.stake > settings.risk.min_stake for p in loop.execution.open_positions),
+              str([p.stake for p in loop.execution.open_positions]))
+    finally:
+        object.__setattr__(settings, "trading_mode", saved)
 
 
 def _ctx_for(loop):

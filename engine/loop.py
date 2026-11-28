@@ -235,6 +235,11 @@ class TradingLoop:
             self._publish("health-veto")
             return
 
+        # War Room: sweep EVERY open market at once, debate the ones with signals.
+        if settings.war_room and self.war_room is not None:
+            await self._sweep_cycle(ctx)
+            return
+
         # 3) Scan → focus symbol.
         self._publish("scan")
         await self._select_focus(ctx)
@@ -265,10 +270,6 @@ class TradingLoop:
                                  "market": ctx.focus_symbol,
                                  "market_by": ("agents" if settings.autopilot and
                                                not self._cli_focus else "you")}
-
-        if settings.war_room and self.war_room is not None:
-            await self._war_room_cycle(ctx)
-            return
 
         # 5) Analytical squads 2 then 3 (strategists 10–13).
         self._publish("analyse")
@@ -333,11 +334,68 @@ class TradingLoop:
         self._publish("fired")
         return pos
 
-    # ── the 40-agent War Room cycle ──────────────────────────────────────────
-    async def _war_room_cycle(self, ctx: MarketContext) -> None:
+    # ── all-market sweep → parallel War Rooms ────────────────────────────────
+    async def _sweep_cycle(self, base: MarketContext) -> None:
+        wr = self.war_room
+        self._publish("sweep")
+        only = [self._cli_focus] if self._cli_focus else None
+        rows = await wr.sweep(base, only=only)
+        if settings.autopilot:
+            thr, why = adaptive_threshold(self.memory)
+            self.consensus.threshold_override = thr
+        else:
+            self.consensus.threshold_override = None
+            why = f"{settings.consensus.analytical_confidence_threshold:.0f}% (fixed setting)"
+        picks = wr.pick_signals(rows, settings.max_war_rooms_per_cycle)
+        st = wr.sweep_state
+        self.state.candidates = [r["symbol"] for r in picks]
+        self.autopilot_status = {"on": settings.autopilot, "threshold": self.consensus.threshold,
+                                 "threshold_reason": why, "recent": self.memory.recent(20),
+                                 "market": ", ".join(self.state.candidates) or
+                                           f"none of {st.get('markets_open', 0)} signalled",
+                                 "market_by": "all-market sweep"}
+        if not picks:
+            self.state.last_action = (f"Swept {st.get('markets_open', 0)} markets "
+                                      f"({st.get('quotes', 0)} live prices): no signal.")
+            self._publish("no-signal")
+            return
+        self.state.focus_symbol = picks[0]["symbol"]
+        self._publish("war rooms")
+        results = await asyncio.gather(*[self._market_session(base, r) for r in picks],
+                                       return_exceptions=True)
+        notes = []
+        for r, res in zip(picks, results):
+            if isinstance(res, Exception):
+                log.error("War Room for %s failed: %s", r["symbol"], res)
+                notes.append(f"{r['symbol']}: error")
+            else:
+                notes.append(f"{r['symbol']}: {res}")
+        self.state.last_action = " · ".join(notes)
+        self._publish("done")
+
+    async def _market_session(self, base: MarketContext, row: Dict[str, Any]) -> str:
+        sym = row["symbol"]
+        ctx = MarketContext(timestamp=time.time())
+        for k in ("currency", "account_balance", "open_positions", "daily_pnl", "active_symbols",
+                  "deriv_ping_ms", "llm_health"):
+            setattr(ctx, k, getattr(base, k))
+        ctx.prior_decisions = [d for d in base.prior_decisions]     # latency gate vote
+        ctx.focus_symbol = sym
+        ctx.candidate_symbols = [sym]
+        await self._load_market_data(ctx, sym)
+        ctx.extra["performance"] = self.memory.brief(sym)
+        await self._war_room_cycle(ctx, row)
+        sess = ctx.extra.get("_wr_session") or {}
+        return sess.get("outcome") or "passed"
+
+    # ── the 40-agent War Room cycle (one market) ─────────────────────────────
+    async def _war_room_cycle(self, ctx: MarketContext, row: Optional[Dict[str, Any]] = None) -> None:
         wr = self.war_room
         self._publish("war-room prep")
-        await wr.prepare(ctx)
+        if row is not None:
+            await wr.prepare(ctx, payouts=row.get("payouts"), candidates=row.get("candidates"))
+        else:
+            await wr.prepare(ctx)
 
         # Original analysts (2 → 3) and the veteran desks (6/7/8) huddle at once.
         self._publish("huddles")
@@ -354,7 +412,7 @@ class TradingLoop:
         final = await wr.floor(ctx)
         if not final:
             result = ConsensusResult(approved=False, reasons=[
-                (wr.last.get("debate") or {}).get("rationale") or "the floor passed"])
+                (wr.session(ctx).get("debate") or {}).get("rationale") or "the floor passed"])
             self.state.consensus = result
             wr.finish(ctx, result)
             self.state.last_action = "War Room: " + result.reasons[0]

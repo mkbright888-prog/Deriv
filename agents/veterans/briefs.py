@@ -153,7 +153,14 @@ def digits_brief(ctx: MarketContext) -> Dict[str, Any]:
 HORIZONS = [(5, "t"), (10, "t"), (1, "m"), (5, "m")]
 
 
-def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
+def options_candidates(ctx: MarketContext, horizons: Optional[List[Tuple[int, str]]] = None,
+                       n_paths: int = 8000) -> Dict[str, Any]:
+    key = f"optc:{horizons}:{n_paths}"
+    return _cache(ctx, key, lambda: _options_candidates(ctx, horizons or HORIZONS, n_paths))
+
+
+def _options_candidates(ctx: MarketContext, horizons: List[Tuple[int, str]],
+                        n_paths: int) -> Dict[str, Any]:
     sym = ctx.focus_symbol or ""
     quotes = ctx.focus_ticks()
     if not quotes:
@@ -180,7 +187,7 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
             row["ev_per_1"] = _r(p * payout - 1.0, 4)
         rows.append(row)
 
-    for dur, unit in HORIZONS:
+    for dur, unit in horizons:
         T = qm.duration_to_years(dur, unit, sym)
         one_sd = S * sigma * math.sqrt(T)
         base = {"duration": dur, "duration_unit": unit}
@@ -196,7 +203,8 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         n_ticks = max(1, int(round(dur if unit == "t" else
                                    T * qm.SECONDS_PER_YEAR / qm.seconds_per_tick(sym))))
         tb = 1.0 * one_sd
-        pt = qm.discrete_barrier_probabilities(S, sigma, n_ticks, sym, upper=S + tb)["touch_upper"]
+        pt = qm.discrete_barrier_probabilities(S, sigma, n_ticks, sym, upper=S + tb,
+                                               n_paths=n_paths)["touch_upper"]
         add("ONETOUCH", h, pt, {**base, "barrier": off(tb)}, f"ONETOUCH:{tag}")
         add("NOTOUCH", h, 1 - pt, {**base, "barrier": off(tb)}, f"NOTOUCH:{tag}")
         eb = 1.0 * one_sd
@@ -206,7 +214,7 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         add("EXPIRYMISS", h, 1 - pin, band, f"EXPIRYMISS:{tag}")
         rb = 1.5 * one_sd
         stay = qm.discrete_barrier_probabilities(S, sigma, n_ticks, sym, upper=S + rb,
-                                                 lower=S - rb)["stay_inside"]
+                                                 lower=S - rb, n_paths=n_paths)["stay_inside"]
         band2 = {**base, "barrier": off(rb), "barrier2": off(-rb)}
         add("RANGE", h, stay, band2, f"RANGE:{tag}")
         add("UPORDOWN", h, 1 - stay, band2, f"UPORDOWN:{tag}")
@@ -219,7 +227,8 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         if ct not in avail:
             continue
         mc = qm.mc_contract_probability(ct, S, sigma, extra["duration"], sym,
-                                        selected_tick=extra.get("selected_tick"), n_paths=6000)
+                                        selected_tick=extra.get("selected_tick"),
+                                        n_paths=min(6000, n_paths))
         params = {**extra, "duration_unit": "t"}
         add(ct, (extra["duration"], "t"), mc["prob"], params,
             f"{ct}:{extra['duration']}t" + (f":{extra['selected_tick']}" if "selected_tick" in extra else ""))

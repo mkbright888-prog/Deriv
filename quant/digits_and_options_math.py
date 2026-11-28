@@ -445,7 +445,14 @@ def synthetic_sigma(symbol: str) -> Optional[float]:
     return int(m.group(1)) / 100.0 if m else None
 
 
+# Measured tick intervals (seconds) per symbol, set by the market sweep from
+# real tick timestamps — real-market symbols don't tick on a fixed clock.
+TICK_SECONDS: Dict[str, float] = {}
+
+
 def seconds_per_tick(symbol: str) -> float:
+    if symbol in TICK_SECONDS:
+        return TICK_SECONDS[symbol]
     return 1.0 if (symbol or "").upper().startswith("1HZ") else 2.0
 
 

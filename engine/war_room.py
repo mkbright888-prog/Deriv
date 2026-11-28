@@ -41,7 +41,9 @@ from agents.schemas import AgentDecision, MarketContext
 from agents.veterans import briefs
 from agents.veterans.huddle import DESK_RULES
 from agents.veterans.personas import BY_ID as PERSONA_BY_ID
+from core.contracts import offered
 from engine.consensus import ConsensusResult
+from quant import digits_and_options_math as qm
 
 log = get_logger(__name__)
 
@@ -49,6 +51,15 @@ K_DIGITS, K_OPTIONS = 100.0, 30.0
 Z_PROVEN = 1.645
 SHORTLIST = 5
 VETERAN_FRONT = (6, 7, 8)
+DIGIT_TYPES = {"DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER", "DIGITMATCH", "DIGITDIFF"}
+COMPACT_BARRIERS = {"DIGITOVER": (1, 4, 7), "DIGITUNDER": (2, 5, 8)}
+SWEEP_HORIZONS_SYN = [(5, "t"), (1, "m")]
+SWEEP_HORIZONS_REAL = [(5, "m"), (15, "m"), (1, "h")]
+SWEEP_SYMBOLS_AT_ONCE = 6
+PRICEABLE = DIGIT_TYPES | {"CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "EXPIRYRANGE",
+                           "EXPIRYMISS", "RANGE", "UPORDOWN", "RUNHIGH", "RUNLOW", "ASIANU",
+                           "ASIAND", "RESETCALL", "RESETPUT", "TICKHIGH", "TICKLOW"}
+SWEEP_TIMEOUT_S = 170
 UP = {"CALL", "HIGHER", "ONETOUCH", "RUNHIGH", "ASIANU", "RESETCALL", "TICKHIGH",
       "MULTUP", "TURBOSLONG", "VANILLALONGCALL", "DIGITOVER", "DIGITEVEN"}
 DOWN = {"PUT", "LOWER", "NOTOUCH", "RUNLOW", "ASIAND", "RESETPUT", "TICKLOW",
@@ -90,7 +101,11 @@ class WarRoom:
         self._regimes: Optional[Dict[str, Any]] = None
         self._intel: Optional[Dict[str, Any]] = None
         self._intel_at = 0.0
-        self.last: Dict[str, Any] = {}       # dashboard snapshot of the latest session
+        self.last: Dict[str, Any] = {}       # most recently started session
+        self.sessions: Dict[str, Dict[str, Any]] = {}   # symbol → latest session
+        self.sweep_state: Dict[str, Any] = {}
+        self._cf_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._probe_sem = asyncio.Semaphore(16)          # proposals in flight, all markets
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -112,17 +127,34 @@ class WarRoom:
     #  1) Prepare the room
     # ══════════════════════════════════════════════════════════════════════════
     @staticmethod
-    def candidate_rows(ctx: MarketContext) -> List[Dict[str, Any]]:
-        """Every Digits + Options candidate the briefs can price, with its params."""
+    def candidate_rows(ctx: MarketContext, compact: bool = False) -> List[Dict[str, Any]]:
+        """
+        Every Digits + Options candidate the briefs can price, with its params —
+        only contract types this symbol actually offers. `compact` (the all-market
+        sweep) keeps a representative subset so ~100 markets can be priced at once.
+        """
         rows: List[Dict[str, Any]] = []
+        sym = ctx.focus_symbol or ""
+        offered_set = set(offered(ctx.focus_contracts()))
+        synthetic = qm.synthetic_sigma(sym) is not None or sym.startswith(("1HZ", "R_"))
         digits, _ = briefs._digits(ctx)
-        for c in briefs.digit_candidates(ctx, digits[-1000:]) if len(digits) >= 50 else []:
-            params: Dict[str, Any] = {"duration": 1, "duration_unit": "t"}
-            if c["prediction"] is not None:
-                params["barrier"] = c["prediction"]
-            rows.append({"key": c["key"], "contract": c["contract"], "params": params,
-                         "family": "digits", "row": c})
-        opts = briefs.options_candidates(ctx)
+        if len(digits) >= 50 and (not offered_set or offered_set & DIGIT_TYPES):
+            for c in briefs.digit_candidates(ctx, digits[-1000:]):
+                if offered_set and c["contract"] not in offered_set:
+                    continue
+                if compact and c["contract"] in ("DIGITOVER", "DIGITUNDER") and \
+                        c["prediction"] not in COMPACT_BARRIERS[c["contract"]]:
+                    continue
+                params: Dict[str, Any] = {"duration": 1, "duration_unit": "t"}
+                if c["prediction"] is not None:
+                    params["barrier"] = c["prediction"]
+                rows.append({"key": c["key"], "contract": c["contract"], "params": params,
+                             "family": "digits", "row": c})
+        if compact:
+            horizons = SWEEP_HORIZONS_SYN if synthetic else SWEEP_HORIZONS_REAL
+            opts = briefs.options_candidates(ctx, horizons=horizons, n_paths=3000)
+        else:
+            opts = briefs.options_candidates(ctx)
         for c in opts.get("candidates", []) if opts.get("available") else []:
             rows.append({"key": c["key"], "contract": c["contract"], "params": dict(c["params"]),
                          "family": "options", "row": c})
@@ -133,13 +165,17 @@ class WarRoom:
                 out.append(r)
         return out
 
-    async def prepare(self, ctx: MarketContext) -> None:
+    async def prepare(self, ctx: MarketContext, payouts: Optional[Dict[str, Any]] = None,
+                      candidates: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Get the room ready. A market found by the sweep passes its live prices in."""
         self.cycles += 1
         sym = ctx.focus_symbol or ""
-        cands = self.candidate_rows(ctx)
+        cands = candidates if candidates is not None else self.candidate_rows(ctx)
         ctx.extra["_wr_candidates"] = cands
 
         async def probe():
+            if payouts is not None:
+                return payouts
             if not cands:
                 return {}
             try:
@@ -176,6 +212,7 @@ class WarRoom:
 
         payouts, intel_snap, reg, mem = await asyncio.gather(
             probe(), intel(), regimes(), self._memory_context(sym))
+        payouts = payouts or {}
         ctx.extra["payouts"] = payouts
         ctx.extra.pop("_briefs", None)       # rebuild briefs with live payouts
         if intel_snap:
@@ -184,10 +221,13 @@ class WarRoom:
             ctx.extra["regimes"] = reg
         ctx.extra.update(mem)
         ctx.extra["entry_indicators"] = self.entry_indicators(ctx)
-        self.last = {"cycle": self.cycles, "symbol": sym, "time": time.time(),
-                     "probed": len(cands), "priced": len(payouts),
-                     "macro_risk": (intel_snap or {}).get("macro_risk"),
-                     "regime": ((reg or {}).get("symbols") or {}).get(sym)}
+        sess = {"cycle": self.cycles, "symbol": sym, "time": time.time(),
+                "probed": len(cands), "priced": len(payouts),
+                "macro_risk": (intel_snap or {}).get("macro_risk"),
+                "regime": ((reg or {}).get("symbols") or {}).get(sym)}
+        ctx.extra["_wr_session"] = sess
+        self.sessions[sym] = sess
+        self.last = sess
 
     async def _memory_context(self, sym: str) -> Dict[str, Any]:
         if self.memory is None:
@@ -243,6 +283,122 @@ class WarRoom:
             if v is not None:
                 out[f"{k}_m5"] = round(v, 5)
         return out
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  0) Sweep EVERY open market at once (no AI) — who has a signal?
+    # ══════════════════════════════════════════════════════════════════════════
+    async def sweep(self, base: MarketContext,
+                    only: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        t0 = time.time()
+        syms = [s for s in base.active_symbols if s.get("exchange_is_open") == 1
+                and (not only or s.get("symbol") in only)]
+        trades: List[Dict[str, Any]] = []
+        rules: List[Dict[str, Any]] = []
+        if self.memory is not None:
+            try:
+                trades = await self.memory.query_trades(limit=5000)
+                rules = [r for r in await self.memory.recent_rules(300) if r.get("active")]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Sweep couldn't read trade memory: %s", exc)
+        sem = asyncio.Semaphore(SWEEP_SYMBOLS_AT_ONCE)
+
+        async def one(s):
+            async with sem:
+                try:
+                    return await self._scan_symbol(s, base, trades, rules)
+                except Exception as exc:  # noqa: BLE001
+                    return {"symbol": s.get("symbol"), "skipped": f"error: {str(exc)[:100]}"}
+
+        tasks = [asyncio.ensure_future(one(s)) for s in syms]
+        done, pending = await asyncio.wait(tasks, timeout=SWEEP_TIMEOUT_S) if tasks else (set(), set())
+        for t in pending:
+            t.cancel()
+        rows = [t.result() for t in tasks if t in done and not t.cancelled()]
+        rows += [{"symbol": s.get("symbol"), "skipped": "sweep time limit"}
+                 for s, t in zip(syms, tasks) if t in pending]
+        scanned = [r for r in rows if not r.get("skipped")]
+        self.sweep_state = {
+            "time": time.time(), "seconds": round(time.time() - t0, 1),
+            "markets_open": len(syms), "markets_priced": sum(1 for r in scanned if r["priced"]),
+            "quotes": sum(r.get("priced", 0) for r in scanned),
+            "rows": sorted(({k: v for k, v in r.items() if k not in ("payouts", "candidates", "shortlist")}
+                            for r in rows), key=lambda r: (not r.get("signal"),
+                                                           -((r.get("best") or {}).get("ev_eff") or -9))),
+        }
+        log.info("Market sweep: %d open markets, %d priced, %d quotes in %.0fs.",
+                 len(syms), self.sweep_state["markets_priced"], self.sweep_state["quotes"],
+                 self.sweep_state["seconds"])
+        return scanned
+
+    async def _scan_symbol(self, s: Dict[str, Any], base: MarketContext,
+                           trades: List[Dict[str, Any]], rules: List[Dict[str, Any]]) -> Dict[str, Any]:
+        sym = s["symbol"]
+        info = {"symbol": sym, "name": s.get("display_name") or sym, "market": s.get("market")}
+        ctx = MarketContext(timestamp=base.timestamp, focus_symbol=sym, currency=base.currency,
+                            account_balance=base.account_balance)
+        ctx.active_symbols = base.active_symbols
+        try:
+            ctx.pip_decimals[sym] = max(0, int(round(-math.log10(float(s.get("pip") or 0.01)))))
+        except (TypeError, ValueError):
+            ctx.pip_decimals[sym] = 2
+        cf = self._cf_cache.get(sym)
+        if not cf or time.time() - cf[0] > 3600:
+            cf = (time.time(), await self.deriv.contracts_for(sym))
+            self._cf_cache[sym] = cf
+        ctx.contracts_for[sym] = cf[1]
+        offered_set = set(offered(cf[1]))
+        if offered_set and not (offered_set & PRICEABLE):
+            return {**info, "skipped": "no Digits/Options contracts here"}
+        resp = await self.deriv.ticks_history(sym, count=1000, style="ticks")
+        h = resp.get("history") or {}
+        prices = [float(p) for p in h.get("prices") or []]
+        times = [float(t) for t in h.get("times") or []]
+        if len(prices) < 60:
+            return {**info, "skipped": f"only {len(prices)} ticks"}
+        if len(times) == len(prices) and len(times) > 10:
+            gaps = sorted(b - a for a, b in zip(times, times[1:]) if b > a)
+            if gaps:
+                qm.TICK_SECONDS[sym] = min(60.0, max(0.5, gaps[len(gaps) // 2]))
+        ctx.ticks[sym] = prices
+        cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
+        payouts: Dict[str, Any] = {}
+        if cands:
+            async with self._probe_sem:
+                try:
+                    rows = await self.deriv.quote_many(
+                        sym, [{"contract_type": c["contract"], "params": c["params"]} for c in cands],
+                        stake=1.0, concurrency=4)
+                    payouts = {c["key"]: r for c, r in zip(cands, rows)
+                               if r.get("ok") and r.get("payout_ratio")}
+                except Exception as exc:  # noqa: BLE001
+                    return {**info, "skipped": f"pricing failed: {str(exc)[:90]}"}
+        ctx.extra.update({"payouts": payouts, "_wr_candidates": cands,
+                          "_wr_evidence": _evidence([t for t in trades if t.get("symbol") == sym]),
+                          "history": {"rules": [r for r in rules if r.get("symbol") in (None, sym)]}})
+        if any(r.get("condition") for r in ctx.extra["history"]["rules"]):
+            ctx.extra["entry_indicators"] = await asyncio.to_thread(self.entry_indicators, ctx)
+        short, rejected = await asyncio.to_thread(self.shortlist, ctx)
+        min_ev = settings.live_min_ev_pct / 100.0
+        edge = [c for c in short if c["proven"] or c["ev_eff"] >= min_ev]
+        best = short[0] if short else (rejected[0] if rejected else None)
+        return {**info, "probed": len(cands), "priced": len(payouts), "shortlist": short,
+                "payouts": payouts, "candidates": cands,
+                "signal": "edge" if edge else ("explore" if short else None),
+                "best": {k: best[k] for k in ("contract", "params", "payout_ratio", "p_eff", "ev_eff",
+                                               "evidence_n", "proven", "exploration")}
+                if best else None}
+
+    @staticmethod
+    def pick_signals(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+        """Markets to debate: every edge signal (best first, up to `limit`); with
+        none, the single best paper exploration across ALL markets."""
+        edge = [r for r in rows if r.get("signal") == "edge"]
+        edge.sort(key=lambda r: r["shortlist"][0]["score"], reverse=True)
+        if edge:
+            return edge[:max(1, limit)]
+        explore = [r for r in rows if r.get("signal") == "explore"]
+        explore.sort(key=lambda r: r["shortlist"][0]["score"], reverse=True)
+        return explore[:1]
 
     # ══════════════════════════════════════════════════════════════════════════
     #  2) The trading policy + shortlist
@@ -461,14 +617,18 @@ class WarRoom:
             return t, f"{t:.0f}% (Autopilot: 0.7 × adaptive {adaptive:.0f}%)"
         return settings.war_room_support_pct, f"{settings.war_room_support_pct:.0f}% (setting)"
 
+    def session(self, ctx: MarketContext) -> Dict[str, Any]:
+        return ctx.extra.setdefault("_wr_session", self.last)
+
     async def decide(self, ctx: MarketContext, adaptive_threshold: Optional[float]) -> ConsensusResult:
+        sess = self.session(ctx)
         final = ctx.extra.get("final_proposal")
         if not final:
             return ConsensusResult(approved=False, reasons=[
-                self.last.get("debate", {}).get("rationale") or "the floor passed"])
+                sess.get("debate", {}).get("rationale") or "the floor passed"])
         vote = self.weighted_vote(ctx, final)
         thr, why = self.support_threshold(adaptive_threshold)
-        self.last["vote"] = {**vote, "threshold": thr, "threshold_reason": why}
+        sess["vote"] = {**vote, "threshold": thr, "threshold_reason": why}
         tally = {"weighted_confidence": vote["weighted_pct"], "voters": vote["voters"]}
         vetoes = [d.agent_id for d in ctx.prior_decisions if d.vetoes]
         if vetoes:
@@ -524,8 +684,8 @@ class WarRoom:
             ctx.extra["final_proposal"] = chosen
             ctx.extra["final_win_prob"] = chosen["p_eff"]
             ctx.extra["exploration"] = chosen["exploration"]
-        self.last.update({"shortlist": short, "rejected": rejected, "debate": deb,
-                          "final": chosen, "quips": self._quips(ctx)})
+        self.session(ctx).update({"shortlist": short, "rejected": rejected, "debate": deb,
+                                  "final": chosen, "quips": self._quips(ctx)})
         return chosen
 
     def _quips(self, ctx: MarketContext) -> List[Dict[str, Any]]:
@@ -537,12 +697,26 @@ class WarRoom:
                 for d in ctx.prior_decisions if d.squad >= 6]
 
     def finish(self, ctx: MarketContext, result: ConsensusResult) -> None:
-        self.last["quips"] = self._quips(ctx)
-        self.last["outcome"] = result.headline()
-        self.last["approved"] = result.approved
+        sess = self.session(ctx)
+        sess["quips"] = self._quips(ctx)
+        sess["outcome"] = result.headline()
+        sess["approved"] = result.approved
+        sess["finished"] = time.time()
 
     def snapshot(self) -> Dict[str, Any]:
-        return self.last
+        """The session to show: the latest finished one (or the one running)."""
+        done = [x for x in self.sessions.values() if x.get("finished")]
+        return max(done, key=lambda x: x["finished"]) if done else self.last
+
+    def sessions_summary(self) -> List[Dict[str, Any]]:
+        rows = []
+        for x in sorted(self.sessions.values(), key=lambda x: x.get("time", 0), reverse=True)[:12]:
+            f = x.get("final") or {}
+            rows.append({"symbol": x.get("symbol"), "time": x.get("time"), "cycle": x.get("cycle"),
+                         "outcome": x.get("outcome") or "debating…", "approved": x.get("approved"),
+                         "pick": f"{f.get('contract')} {f.get('params')}" if f else None,
+                         "ev_eff": f.get("ev_eff")})
+        return rows
 
 
 # ── evidence helpers ─────────────────────────────────────────────────────────

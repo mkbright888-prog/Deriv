@@ -127,6 +127,12 @@ class RuntimeConfig:
                        "contracts can be traded. OFF: the original 20-agent pipeline.",
                   getter=lambda: "on" if settings.war_room else "off",
                   setter=lambda v: object.__setattr__(settings, "war_room", v == "on"))
+        self._add(key="max_war_rooms_per_cycle", section="War Room",
+                  label="Markets debated per cycle", kind="int", min=1,
+                  help="Every cycle scans ALL open markets at once (no AI calls). Each market "
+                       "with a signal gets its own 40-agent War Room in parallel — up to this "
+                       "many (~20 AI calls each). Strongest signals first.",
+                  getter=_get(S, "max_war_rooms_per_cycle"), setter=_set(S, "max_war_rooms_per_cycle"))
         self._add(key="exploration_band_pct", section="War Room", label="Paper exploration band",
                   kind="float", unit="% EV", min=0,
                   help="PAPER only: the room may take contracts whose evidence-adjusted EV is "

@@ -68,7 +68,7 @@ class EvolutionEngine:
             return None
         trade = result.trade or {}
         wr = trade.get("war_room") or {}
-        last = self.war_room.last if self.war_room else {}
+        last = ctx.extra.get("_wr_session") or (self.war_room.last if self.war_room else {})
         quotes = ctx.ticks.get(pos.symbol) or []
         dec = ctx.pip(pos.symbol)
         try:
