@@ -66,25 +66,78 @@ class Dashboard:
             web.get("/", self._index),
             web.get("/api/state", self._state),
             web.get("/healthz", self._health),
+            web.get("/login", self._login_page),
+            web.post("/login", self._login_submit),
+            web.get("/logout", self._logout),
         ])
 
     # ── auth ─────────────────────────────────────────────────────────────────
-    @web.middleware
-    async def _auth_mw(self, request: web.Request, handler):
+    # A login page + a signed session cookie (30 days). We deliberately do NOT
+    # use HTTP Basic auth: mobile browsers forget Basic credentials between the
+    # dashboard's background refreshes and keep re-showing their sign-in popup.
+    _COOKIE = "swarm_session"
+    _OPEN_PATHS = {"/healthz", "/login", "/logout"}
+
+    @staticmethod
+    def _session_token(pw: str) -> str:
+        # Derived from the password, so changing DASHBOARD_PASSWORD on Render
+        # logs every device out automatically.
+        return hmac.new(pw.encode(), b"deriv-swarm-session-v1", "sha256").hexdigest()
+
+    def _authed(self, request: web.Request) -> bool:
         pw = settings.dashboard_password
-        if not pw or request.path == "/healthz":
-            return await handler(request)
+        if not pw:
+            return True
+        cookie = request.cookies.get(self._COOKIE, "")
+        if cookie and hmac.compare_digest(cookie, self._session_token(pw)):
+            return True
+        # Still accept an Authorization: Basic header (handy for scripts/curl),
+        # but never send a WWW-Authenticate challenge, so no popup can appear.
         header = request.headers.get("Authorization", "")
         if header.startswith("Basic "):
             try:
                 decoded = base64.b64decode(header[6:]).decode("utf-8", "ignore")
                 supplied = decoded.split(":", 1)[1] if ":" in decoded else ""
-                if hmac.compare_digest(supplied.encode(), pw.encode()):
-                    return await handler(request)
+                return hmac.compare_digest(supplied.encode(), pw.encode())
             except Exception:
-                pass
-        return web.Response(status=401, text="Authentication required",
-                            headers={"WWW-Authenticate": 'Basic realm="Deriv Swarm"'})
+                return False
+        return False
+
+    @web.middleware
+    async def _auth_mw(self, request: web.Request, handler):
+        if request.path in self._OPEN_PATHS or self._authed(request):
+            return await handler(request)
+        if request.path.startswith("/api/"):
+            return web.json_response({"error": "login required"}, status=401)
+        raise web.HTTPFound("/login")
+
+    async def _login_page(self, request: web.Request) -> web.Response:
+        if not settings.dashboard_password or self._authed(request):
+            raise web.HTTPFound("/")
+        failed = request.query.get("e") == "1"
+        page = _LOGIN.replace("{{ERROR}}", "Wrong password — try again."
+                              if failed else "")
+        return web.Response(text=page, content_type="text/html",
+                            headers={"Cache-Control": "no-store"})
+
+    async def _login_submit(self, request: web.Request) -> web.Response:
+        pw = settings.dashboard_password
+        form = await request.post()
+        supplied = str(form.get("password", ""))
+        if not pw or not hmac.compare_digest(supplied.encode(), pw.encode()):
+            await asyncio.sleep(1.0)          # slow down guessing
+            raise web.HTTPFound("/login?e=1")
+        resp = web.HTTPFound("/")
+        https = (request.headers.get("X-Forwarded-Proto", request.scheme) == "https")
+        resp.set_cookie(self._COOKIE, self._session_token(pw),
+                        max_age=30 * 24 * 3600, httponly=True,
+                        samesite="Lax", secure=https, path="/")
+        raise resp
+
+    async def _logout(self, _request: web.Request) -> web.Response:
+        resp = web.HTTPFound("/login")
+        resp.del_cookie(self._COOKIE, path="/")
+        raise resp
 
     # ── handlers ─────────────────────────────────────────────────────────────
     async def _health(self, _request: web.Request) -> web.Response:
@@ -271,7 +324,7 @@ td.r,th.r{text-align:right}
 </div></div>
 
 <section class="card"><h2>Log</h2><div id="log" class="log"></div></section>
-<p class="small">Read-only view. Updates every 3 seconds. Paper mode places no real orders.</p>
+<p class="small">Read-only view. Updates every 3 seconds. Paper mode places no real orders. · <a href="logout" style="color:inherit">Log out</a></p>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -352,7 +405,8 @@ function render(d){
 
 async function tick(){
   try{
-    const r=await fetch('api/state',{cache:'no-store'});
+    const r=await fetch('api/state',{cache:'no-store',credentials:'same-origin'});
+    if(r.status===401){location.href='login';return}
     if(!r.ok)throw new Error('HTTP '+r.status);
     render(await r.json());lastOk=Date.now();$('err').style.display='none';
   }catch(e){$('err').textContent='Connection problem: '+e.message+' — retrying…';$('err').style.display='block'}
@@ -360,3 +414,38 @@ async function tick(){
 }
 tick();setInterval(tick,3000);
 </script></body></html>"""
+
+
+_LOGIN = r"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Deriv Swarm · Sign in</title>
+<style>
+:root{--bg:#f4f5f8;--panel:#fff;--ink:#14161c;--muted:#666d7c;--line:#e3e6ec;--accent:#3355d6;--down:#c8343e}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1016;--panel:#151a23;--ink:#e8ebf2;--muted:#8a93a6;--line:#232a36;--accent:#7b97ff;--down:#ff6b74}}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);
+  font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+main{max-width:380px;margin:12vh auto 0;padding:0 16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px 20px}
+h1{font-size:20px;margin:0 0 4px} p{color:var(--muted);margin:0 0 18px;font-size:14px}
+label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+input{width:100%;font-size:17px;padding:12px 14px;border-radius:10px;border:1px solid var(--line);
+  background:var(--bg);color:var(--ink);outline:none}
+input:focus{border-color:var(--accent)}
+button{margin-top:14px;width:100%;font-size:16px;font-weight:700;padding:12px;border:0;border-radius:10px;
+  background:var(--accent);color:#fff}
+.err{color:var(--down);font-size:14px;margin-top:10px;min-height:1em}
+</style></head>
+<body><main><div class="card">
+<h1>Deriv Swarm</h1>
+<p>Enter your dashboard password. You'll stay signed in on this device for 30 days.</p>
+<form method="post" action="login">
+  <input type="text" name="username" value="dashboard" autocomplete="username" hidden>
+  <label for="pw">Password</label>
+  <input id="pw" type="password" name="password" autocomplete="current-password" autofocus required>
+  <button type="submit">Sign in</button>
+  <div class="err">{{ERROR}}</div>
+</form>
+</div></main></body></html>"""

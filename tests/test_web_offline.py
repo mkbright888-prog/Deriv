@@ -64,6 +64,29 @@ async def _run() -> None:
             check("/healthz open without auth", r.status == 200)
             r = await client.get("/api/state")
             check("/api/state needs auth", r.status == 401)
+            check("no browser popup challenge (no WWW-Authenticate)",
+                  "WWW-Authenticate" not in r.headers)
+            r = await client.get("/", allow_redirects=False)
+            check("page redirects to login", r.status == 302
+                  and r.headers.get("Location") == "/login")
+            r = await client.get("/login")
+            check("login page served", r.status == 200
+                  and 'type="password"' in await r.text())
+            r = await client.post("/login", data={"password": "nope"},
+                                  allow_redirects=False)
+            check("wrong login → back to login with error",
+                  r.status == 302 and "e=1" in r.headers.get("Location", ""))
+            r = await client.post("/login", data={"password": "s3cret"},
+                                  allow_redirects=False)
+            check("right login sets 30-day session cookie",
+                  r.status == 302 and "swarm_session" in r.cookies
+                  and r.cookies["swarm_session"]["max-age"] == str(30 * 24 * 3600))
+            r = await client.get("/api/state")       # cookie jar now has session
+            check("cookie session grants access", r.status == 200)
+            r = await client.get("/logout", allow_redirects=False)
+            client.session.cookie_jar.clear()
+            r = await client.get("/api/state")
+            check("logged out → locked again", r.status == 401)
             bad = {"Authorization": "Basic " + base64.b64encode(b"x:wrong").decode()}
             r = await client.get("/api/state", headers=bad)
             check("wrong password rejected", r.status == 401)
