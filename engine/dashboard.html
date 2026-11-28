@@ -130,7 +130,7 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
   <div id="loginForm" style="display:none">
     <p class="small" style="margin:6px 0 10px">Log in on Deriv's own page — your Deriv password never touches this server.</p>
     <label class="small" for="appid">Your Deriv App ID</label>
-    <div class="row" style="margin:4px 0 10px"><input id="appid" inputmode="numeric" placeholder="e.g. 12345" autocomplete="off"></div>
+    <div class="row" style="margin:4px 0 10px"><input id="appid" placeholder="Paste your App ID (letters and numbers)" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
     <button class="btn primary block" id="btnOauth">Log in with Deriv</button>
     <details style="margin-top:12px"><summary class="small">First time? How to get an App ID</summary>
       <ol class="small" style="padding-left:18px;margin:8px 0">
@@ -145,7 +145,7 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
     <details style="margin-top:10px"><summary class="small">Use a Personal Access Token instead</summary>
       <div style="margin-top:8px">
         <input id="pat" type="password" placeholder="pat_…" autocomplete="off" style="margin-bottom:8px">
-        <input id="patApp" inputmode="numeric" placeholder="App ID of your PAT app" autocomplete="off" style="margin-bottom:8px">
+        <input id="patApp" placeholder="App ID of your PAT app" autocomplete="off" autocapitalize="off" spellcheck="false" style="margin-bottom:8px">
         <button class="btn block" id="btnPat">Connect with token</button>
       </div>
     </details>
