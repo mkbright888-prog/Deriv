@@ -116,72 +116,80 @@ class RuntimeConfig:
                   "Leave blank to let the 4 scanner agents pick (uses more AI calls).",
                   getter=_get(S, "focus_symbol"), setter=_set(S, "focus_symbol"))
         self._add(key="scan_interval_s", section="Trading", label="Cycle interval",
-                  kind="float", unit="s", min=30, max=3600,
-                  help="Seconds between analysis cycles. Each cycle costs ~15 AI calls.",
+                  kind="float", unit="s", min=5,
+                  help="Seconds between analysis cycles. Each cycle costs ~15 AI calls — "
+                       "short intervals burn free AI quotas fast. (Min 5 s so Deriv and the "
+                       "AI providers don't block the bot.)",
                   getter=_get(S, "scan_interval_s"), setter=_set(S, "scan_interval_s"))
         self._add(key="top_assets_to_analyse", section="Trading",
-                  label="Scanner shortlist size", kind="int", min=1, max=10,
+                  label="Scanner shortlist size", kind="int", min=1,
                   getter=_get(S, "top_assets_to_analyse"),
                   setter=_set(S, "top_assets_to_analyse"))
         self._add(key="paper_balance", section="Trading", label="Paper starting balance",
-                  kind="float", min=10, max=10_000_000,
+                  kind="float", min=0.01,
                   help="Virtual balance for paper mode (applies after a restart).",
                   getter=_get(S, "paper_balance"), setter=_set(S, "paper_balance"))
 
         # Risk
         for key, label, lo, hi, unit, help_ in [
-            ("max_risk_per_trade_pct", "Max risk per trade", 0.1, 10, "%",
-             "Hard cap on any single stake as % of balance."),
-            ("daily_drawdown_limit_pct", "Daily loss limit", 0.5, 50, "%",
-             "Stop trading for the day after losing this % of balance."),
-            ("kelly_fraction_cap", "Kelly fraction cap", 0.01, 1, "",
-             "0.25 = quarter-Kelly. Lower is safer."),
-            ("min_stake", "Minimum stake", 0.35, 1000, "", ""),
-            ("max_stake", "Maximum stake", 0.35, 100_000, "", "Absolute stake ceiling."),
-            ("min_payout_ratio", "Min payout ratio", 0.5, 5, "x",
-             "Veto contracts whose payout/stake is below this."),
-            ("accumulator_growth_min_pct", "Accumulator growth min", 1, 5, "%", ""),
-            ("accumulator_growth_max_pct", "Accumulator growth max", 1, 5, "%", ""),
+            ("max_risk_per_trade_pct", "Max risk per trade", 0.01, 100, "%",
+             "Cap on any single stake as % of balance. 100 = no cap."),
+            ("daily_drawdown_limit_pct", "Daily loss limit", 0.01, 100, "%",
+             "Stop trading for the day after losing this % of balance. 100 = never stop."),
+            ("kelly_fraction_cap", "Kelly fraction cap", 0, 1, "",
+             "0.25 = quarter-Kelly, 1 = full Kelly (the mathematical maximum)."),
+            ("min_stake", "Minimum stake", 0, None, "",
+             "Deriv enforces its own minimum (about 0.35) on top of this."),
+            ("max_stake", "Maximum stake", 0.01, None, "", "Absolute stake ceiling."),
+            ("min_payout_ratio", "Min payout ratio", 0, None, "x",
+             "Veto contracts whose payout/stake is below this. 0 = never veto on payout."),
+            ("accumulator_growth_min_pct", "Accumulator growth min", 1, 5, "%",
+             "Deriv only offers 1–5%."),
+            ("accumulator_growth_max_pct", "Accumulator growth max", 1, 5, "%",
+             "Deriv only offers 1–5%."),
         ]:
             self._add(key=key, section="Risk", label=label, kind="float", min=lo,
                       max=hi, unit=unit, help=help_, getter=_get(r, key),
                       setter=_set(r, key))
         for key, label, lo, hi in [
-            ("max_concurrent_positions", "Max open positions", 1, 20),
-            ("max_correlated_positions", "Max correlated positions", 0, 20),
-            ("multiplier_min", "Multiplier min", 1, 5000),
-            ("multiplier_max", "Multiplier max", 1, 5000),
+            ("max_concurrent_positions", "Max open positions", 1, None),
+            ("max_correlated_positions", "Max correlated positions", 0, None),
+            ("multiplier_min", "Multiplier min", 1, None),
+            ("multiplier_max", "Multiplier max", 1, None),
         ]:
             self._add(key=key, section="Risk", label=label, kind="int", min=lo, max=hi,
                       getter=_get(r, key), setter=_set(r, key))
 
         # Consensus
         self._add(key="analytical_confidence_threshold", section="Consensus",
-                  label="Approval threshold", kind="float", unit="%", min=50, max=100,
-                  help="Weighted analyst confidence needed to trade.",
+                  label="Approval threshold", kind="float", unit="%", min=0, max=100,
+                  help="Weighted analyst confidence needed to trade. Lower = more "
+                       "trades on weaker agreement.",
                   getter=_get(c, "analytical_confidence_threshold"),
                   setter=_set(c, "analytical_confidence_threshold"))
         self._add(key="min_quorum", section="Consensus", label="Minimum analyst votes",
-                  kind="int", min=1, max=13, getter=_get(c, "min_quorum"),
+                  kind="int", min=0, getter=_get(c, "min_quorum"),
+                  help="How many analysts must actually vote. 0 = no minimum.",
                   setter=_set(c, "min_quorum"))
         self._add(key="max_execution_latency_ms", section="Consensus",
-                  label="Max Deriv latency", kind="float", unit="ms", min=50, max=5000,
+                  label="Max Deriv latency", kind="float", unit="ms", min=1,
                   help="Latency monitor vetoes trades above this ping.",
                   getter=_get(c, "max_execution_latency_ms"),
                   setter=_set(c, "max_execution_latency_ms"))
 
         # Execution (Execution Sniper)
         for key, attr, label, kind, lo, hi, unit, help_ in [
-            ("take_profit_pct", "TAKE_PROFIT_PCT", "Take profit", "float", 0.05, 10, "×stake",
+            ("take_profit_pct", "TAKE_PROFIT_PCT", "Take profit", "float", 0.01, None, "×stake",
              "Close live contracts early at this profit (0.6 = +60% of stake)."),
-            ("stop_loss_pct", "STOP_LOSS_PCT", "Stop loss", "float", 0.05, 1, "×stake",
-             "Close live contracts early at this loss (0.8 = −80% of stake)."),
-            ("default_duration", "DEFAULT_DURATION", "Default duration", "int", 1, 3600,
+            ("stop_loss_pct", "STOP_LOSS_PCT", "Stop loss", "float", 0.01, 1, "×stake",
+             "Close live contracts early at this loss (0.8 = −80% of stake; a "
+             "contract can't lose more than its stake, so 1 = no early stop)."),
+            ("default_duration", "DEFAULT_DURATION", "Default duration", "int", 1, None,
              "", "Contract length when the strategist doesn't specify one."),
             ("default_multiplier", "DEFAULT_MULTIPLIER", "Default multiplier", "int", 1,
-             5000, "x", ""),
+             None, "x", "Deriv only accepts certain values per symbol."),
             ("default_growth_rate", "DEFAULT_GROWTH_RATE", "Accumulator growth rate",
-             "float", 0.01, 0.05, "", "0.02 = 2% per tick."),
+             "float", 0.01, 0.05, "", "0.02 = 2% per tick. Deriv only offers 1–5%."),
         ]:
             g, s_ = _sniper_attr(attr)
             self._add(key=key, section="Execution", label=label, kind=kind, min=lo,

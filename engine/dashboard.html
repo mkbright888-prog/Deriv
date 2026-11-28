@@ -415,7 +415,14 @@ $('btnSave').onclick=async()=>{
   document.querySelectorAll('#cfg .ferr').forEach(e=>e.textContent='');
   if(!Object.keys(changes).length){banner('Nothing changed.','ok');return}
   const j=await api('api/config',{body:{changes}}).catch(e=>({ok:false,error:e.message}));
-  if(!j.ok){banner(j.error||'Not saved');Object.entries(j.errors||{}).forEach(([k,m])=>{const i=$('f_'+k);if(i)i.closest('.field').querySelector('.ferr').textContent=m});return}
+  if(!j.ok){
+    const errs=Object.entries(j.errors||{});let first=null;
+    const parts=errs.map(([k,m])=>{const i=$('f_'+k);let label=k;
+      if(i){const f=i.closest('.field');f.querySelector('.ferr').textContent=m;label=f.querySelector('label').textContent;first=first||f}
+      return `${label}: ${m}`});
+    banner(parts.length?'Not saved — '+parts.join(' · '):(j.error||'Not saved'));
+    if(first)setTimeout(()=>first.scrollIntoView({behavior:'smooth',block:'center'}),400);
+    return}
   banner(`Saved ${j.applied.length} setting(s) — applied immediately.`+(j.secrets_persisted===false?' (keys kept until restart only)':''),'ok');
   if(changes.dashboard_password){setTimeout(()=>location.href='login',1500);return}
   loadConfig();
