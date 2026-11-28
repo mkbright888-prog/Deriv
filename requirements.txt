@@ -1,0 +1,19 @@
+# ─── Deriv Multi-Agent Trading Swarm — runtime dependencies ───────────────────
+# Pinned to lower bounds; tested against the versions noted in comments.
+
+# Async networking
+websockets>=12.0              # Deriv WebSocket v3 transport
+httpx>=0.27.0                # Async HTTP client for Groq / Gemini / Nvidia NIM
+
+# Config / secrets
+python-dotenv>=1.0.1         # Loads API keys from .env
+
+# Quant / data
+numpy>=1.26.0                # Vectorised indicator math
+pandas>=2.2.0               # OHLC frames, rolling windows
+
+# CLI dashboard (Phase 3)
+rich>=13.7.0                # Live tables, consensus board, log panes
+
+# ─── Standard library used (no install needed) ────────────────────────────────
+# asyncio, json, logging, dataclasses, enum, time, random, typing, contextlib
