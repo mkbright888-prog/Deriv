@@ -173,17 +173,22 @@ async def _run():
         r = await c.get("/api/deriv/accounts"); j = await r.json()
         types = {a["account_type"]: a["balance"] for a in j["result"]}
         check("both demo and real balances listed", types == {"demo": 10000.0, "real": 25.5}, str(types))
+        await asyncio.sleep(0.05)               # let the immediate reconnect run
+        check("account connects right after login (no waiting for a cycle)",
+              deriv.account_id == "DOT900001" and deriv.channel == "demo")
+        deriv.channel, deriv.account_id = "public", None   # simulate still connecting
         r = await c.post("/api/trading/mode", headers=H, json={"mode": "live"})
         j = await r.json()
-        check("live refused before account connects", not j["ok"], j.get("error", ""))
-        await drain()
+        check("live refused while not connected to the account", not j["ok"], j.get("error", ""))
+        await deriv.reconnect()
         r = await c.post("/api/trading/mode", headers=H, json={"mode": "live"})
         j = await r.json()
         check("live on DEMO allowed once connected", j["ok"] and settings.trading_mode is TradingMode.LIVE)
         r = await c.post("/api/deriv/select", headers=H, json={"account_id": "ROT500777"})
         j = await r.json()
         check("switching account drops back to PAPER", j["ok"] and settings.trading_mode is TradingMode.PAPER)
-        await drain()
+        await asyncio.sleep(0.05)
+        check("switched account connects immediately", deriv.account_id == "ROT500777")
         r = await c.post("/api/trading/mode", headers=H, json={"mode": "live"})
         j = await r.json()
         check("REAL money refused without typing REAL", not j["ok"] and "REAL" in j["error"])

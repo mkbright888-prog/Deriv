@@ -195,7 +195,7 @@ def _build_providers() -> Dict[Provider, ProviderConfig]:
             "nemotron": _env("NVIDIA_MODEL_NEMOTRON", "meta/llama-3.3-70b-instruct"),
         },
         default_model_key="nemotron",
-        timeout_s=90.0,          # 405B heavy reasoning — generous timeout
+        timeout_s=45.0,          # free-tier latency varies; fail over rather than stall
     )
     return {Provider.GROQ: groq, Provider.GEMINI: gemini, Provider.NVIDIA: nvidia}
 

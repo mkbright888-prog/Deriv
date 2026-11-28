@@ -97,6 +97,8 @@ class TradingLoop:
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()              # cut the inter-cycle sleep short
         self._reconnect_requested = False
+        self._reconnect_lock = asyncio.Lock()
+        self._reconnect_task: Optional[asyncio.Task] = None
         self._live_day: Optional[tuple] = None    # (utc date, balance at day start)
         self._active_symbols: List[Dict[str, Any]] = []
         self._symbols_loaded_at = 0.0
@@ -148,9 +150,31 @@ class TradingLoop:
         self._stop.set()
 
     def request_reconnect(self) -> None:
-        """Reconnect Deriv (new login/account) before the next cycle, now."""
+        """
+        Reconnect Deriv (new login / account / logout) right away — don't wait
+        for the current analysis cycle, which can take minutes. Safe because
+        every caller switches to paper first, so no live order is in flight;
+        any in-flight market-data request just fails and the cycle fails closed.
+        """
         self._reconnect_requested = True
         self._wake.set()
+        try:
+            if self._reconnect_task is None or self._reconnect_task.done():
+                self._reconnect_task = asyncio.create_task(self._do_reconnect())
+        except RuntimeError:                       # no running event loop
+            pass
+
+    async def _do_reconnect(self) -> None:
+        async with self._reconnect_lock:
+            if not self._reconnect_requested:
+                return
+            self._reconnect_requested = False
+            try:
+                await self.deriv.reconnect()
+            except Exception as exc:  # noqa: BLE001
+                log.error("Reconnect failed: %s", exc)
+            self._live_day = None
+            self.state.start_balance = 0.0
 
     def wake(self) -> None:
         self._wake.set()
@@ -169,14 +193,8 @@ class TradingLoop:
     # ── one full cycle ───────────────────────────────────────────────────────
     async def run_cycle(self) -> None:
         if self._reconnect_requested:
-            self._reconnect_requested = False
             self._publish("reconnect")
-            try:
-                await self.deriv.reconnect()
-            except Exception as exc:  # noqa: BLE001
-                log.error("Reconnect failed: %s", exc)
-            self._live_day = None
-            self.state.start_balance = 0.0
+            await self._do_reconnect()
         ctx = MarketContext(timestamp=time.time())
         ctx.currency = self.state.currency
         self.state.decisions = []

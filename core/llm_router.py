@@ -251,6 +251,7 @@ class LLMRouter:
         self._resolved: Dict[Tuple[Provider, str], str] = {}
         self._bad_models: set = set()          # (provider, model) that 404/410'd
         self._no_json_mode: set = set()        # (provider, model) rejecting json mode
+        self._json_strikes: Dict[Tuple[Provider, str], int] = {}  # consecutive non-JSON
         self._model_lock = asyncio.Lock()
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -334,6 +335,7 @@ class LLMRouter:
                     )
                     total_attempts += attempts
                     data = extract_json(text)
+                    self._json_strikes.pop((provider, model), None)
                     health.record_success()
                     latency_ms = (time.perf_counter() - started) * 1000.0
                     log.debug(
@@ -363,6 +365,16 @@ class LLMRouter:
                     log.warning("route %s: %s — falling back", task.value, exc)
                     break
                 except ValueError as exc:  # JSON extraction failed
+                    strikes = self._json_strikes.get((provider, model), 0) + 1
+                    self._json_strikes[(provider, model)] = strikes
+                    if strikes >= 2:
+                        # This model can't follow the JSON format — set it aside
+                        # and let discovery pick a different one.
+                        self._bad_models.add((provider, model))
+                        self._resolved.pop((provider, model_key), None)
+                        log.warning("%s/%s keeps returning non-JSON — switching to "
+                                    "another model.", provider.value, model)
+                        continue
                     health.record_failure(cfg, f"bad JSON: {exc}")
                     errors.append(f"{provider.value}: unparseable response ({exc})")
                     log.warning("route %s: %s/%s returned non-JSON — falling back",
@@ -392,6 +404,7 @@ class LLMRouter:
         Raises ProviderCallError when retries are exhausted or the error is fatal.
         """
         attempt = 0
+        timeouts = 0
         last_exc: Optional[Exception] = None
 
         while attempt < cfg.max_retries:
@@ -410,6 +423,11 @@ class LLMRouter:
                 last_exc = exc
                 if not exc.retryable:
                     raise
+                if "timeout" in str(exc).lower():
+                    timeouts += 1
+                    if timeouts >= 2:          # a slow model rarely gets faster
+                        raise ProviderCallError(cfg.name, f"timed out twice ({exc})",
+                                                retryable=True)
                 delay = self._backoff_delay(cfg, attempt, getattr(exc, "retry_after", None))
                 log.debug("%s attempt %d/%d failed (%s); retry in %.2fs",
                           cfg.name.value, attempt, cfg.max_retries, exc, delay)
@@ -447,7 +465,9 @@ class LLMRouter:
                 {"role": "user", "content": user},
             ],
             "temperature": temperature,
-            "max_tokens": max(max_tokens, 4096) if _is_reasoning(model) else max_tokens,
+            # Generous cap: answers are short JSON, but models that "think" first
+            # (some unlisted) return nothing if the cap cuts them off.
+            "max_tokens": max(max_tokens, 4096 if _is_reasoning(model) else 2048),
             "stream": False,
         }
         if (cfg.name, model) not in self._no_json_mode:
