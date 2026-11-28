@@ -43,7 +43,8 @@ log = get_logger(__name__)
 # Timeframes fetched each cycle (Deriv granularity seconds).
 TIMEFRAMES = [60, 300, 900, 3600, 14400]
 CANDLE_COUNT = 200
-TICK_COUNT = 500
+TICK_COUNT = 1000          # digit statistics use up to 1000 ticks
+FOCUS_REUSE_S = 1800      # Autopilot keeps its chosen market ~30 min (saves scanner calls)
 
 
 @dataclass
@@ -89,7 +90,10 @@ class TradingLoop:
         self.consensus = ConsensusEngine(judge=self.swarm.judge)
         self.execution = ExecutionManager(deriv, self.swarm.sniper)
         self.memory = PerformanceMemory()          # controller attaches the store
-        self.execution.on_close = self.memory.record
+        self.execution.on_close = self._on_close
+        self.war_room = None                       # engine.war_room.WarRoom (main attaches)
+        self.evolution = None                      # engine.evolution_engine.EvolutionEngine
+        self._focus_cache: Optional[tuple] = None  # (symbol, chosen_at)
         self.autopilot_status: Dict[str, Any] = {}
         self._cli_focus = focus_override           # --symbol beats the panel setting
         self.on_update = on_update
@@ -119,6 +123,11 @@ class TradingLoop:
         if settings.autopilot:
             return None
         return settings.focus_symbol or None
+
+    async def _on_close(self, pos) -> None:
+        await self.memory.record(pos)
+        if self.evolution is not None:
+            await self.evolution.on_close(pos)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -257,6 +266,10 @@ class TradingLoop:
                                  "market_by": ("agents" if settings.autopilot and
                                                not self._cli_focus else "you")}
 
+        if settings.war_room and self.war_room is not None:
+            await self._war_room_cycle(ctx)
+            return
+
         # 5) Analytical squads 2 then 3 (strategists 10–13).
         self._publish("analyse")
         await self._run_agents(self.swarm.by_squad(2), ctx)
@@ -287,6 +300,9 @@ class TradingLoop:
             return
 
         # 9) Execute.
+        await self._execute(ctx, result)
+
+    async def _execute(self, ctx: MarketContext, result: ConsensusResult):
         if settings.trading_mode is TradingMode.LIVE and \
                 not getattr(self.deriv, "is_authenticated", False):
             self.state.last_action = ("APPROVED but not placed: LIVE mode needs a "
@@ -315,6 +331,68 @@ class TradingLoop:
         self.state.realized_pnl = self.execution.realized_pnl
         self.state.positions = self.execution.open_position_rows()
         self._publish("fired")
+        return pos
+
+    # ── the 40-agent War Room cycle ──────────────────────────────────────────
+    async def _war_room_cycle(self, ctx: MarketContext) -> None:
+        wr = self.war_room
+        self._publish("war-room prep")
+        await wr.prepare(ctx)
+
+        # Original analysts (2 → 3) and the veteran desks (6/7/8) huddle at once.
+        self._publish("huddles")
+        strat = [a for a in self.swarm.by_squad(3) if a.agent_id != "payout_iv_optimizer"]
+
+        async def originals():
+            await self._run_agents(self.swarm.by_squad(2), ctx)
+            await self._run_agents(strat, ctx)
+        await asyncio.gather(originals(), wr.run_front(ctx, self._run_agents))
+        self._apply_agent_parameters(ctx)
+
+        # Floor debate → the room's single proposal (or a pass).
+        self._publish("floor debate")
+        final = await wr.floor(ctx)
+        if not final:
+            result = ConsensusResult(approved=False, reasons=[
+                (wr.last.get("debate") or {}).get("rationale") or "the floor passed"])
+            self.state.consensus = result
+            wr.finish(ctx, result)
+            self.state.last_action = "War Room: " + result.reasons[0]
+            self._publish("rejected")
+            return
+
+        # Fresh price for the pick, then gates + psychology squad in parallel.
+        self._publish("price")
+        from core.contracts import ContractError
+        try:
+            params = self.swarm.sniper.build_proposal_params(
+                ctx.focus_symbol, final["contract"], 1.0, ctx.currency, overrides=final["params"])
+            prop = await self.deriv.proposal(params)
+            if prop and prop.get("id"):
+                ctx.proposals[final["contract"]] = prop
+        except (ContractError, Exception) as exc:  # noqa: BLE001
+            log.info("Fresh price for %s failed (%s); using the probe price.", final["contract"], exc)
+
+        self._publish("defend")
+        await asyncio.gather(
+            self._run_agents([self.swarm.get("payout_iv_optimizer")], ctx),
+            self._run_agents(self.swarm.by_squad(4), ctx),
+            self._run_agents(self.swarm.by_squad(9), ctx))
+
+        self._publish("consensus")
+        result = await wr.decide(ctx, self.consensus.threshold_override)
+        self.state.consensus = result
+        self.state.decisions = list(ctx.prior_decisions)
+        wr.finish(ctx, result)
+        if not result.approved:
+            self.state.last_action = "War Room: " + result.headline()
+            self._publish("rejected")
+            return
+        pos = await self._execute(ctx, result)
+        if pos is not None and self.evolution is not None:
+            await self.evolution.record_open(pos, ctx, result)
+            if final.get("exploration"):
+                self.state.last_action += " (exploration, min stake)"
 
     # ── phase helpers ────────────────────────────────────────────────────────
     async def _ingest(self, ctx: MarketContext) -> None:
@@ -397,23 +475,33 @@ class TradingLoop:
                 log.info("Autopilot adjusted %s's %s: %s", d.agent_id, ct, n)
 
     async def _settle_paper_positions(self, ctx: MarketContext) -> None:
-        """Close paper contracts whose (simulated) expiry has passed."""
-        from engine.execution import paper_outcome
+        """Close paper contracts whose expiry has passed, settled on the real tick path."""
+        from engine.execution import simulate_on_path
         now = time.time()
         due = [p for p in self.execution.open_positions
                if p.is_paper and p.expiry_time is not None and now >= p.expiry_time]
         for pos in due:
-            try:
-                resp = await self.deriv.ticks_history(pos.symbol, count=1, style="ticks")
-                prices = (resp.get("history") or {}).get("prices") or []
-                if not prices:
-                    continue
-                exit_spot = float(prices[-1])
-            except Exception as exc:
-                log.debug("Paper settle quote for %s failed: %s", pos.symbol, exc)
-                continue
             pip = _pip_decimals(self._active_symbols, pos.symbol)
-            profit = paper_outcome(pos, exit_spot, pip)
+            try:
+                resp = await self.deriv.ticks_history(
+                    pos.symbol, count=5000, start=int(pos.entry_time) - 1, end="latest",
+                    style="ticks")
+                h = resp.get("history") or {}
+                prices = [float(x) for x in h.get("prices") or []]
+                times = [int(x) for x in h.get("times") or []]
+            except Exception as exc:
+                log.debug("Paper settle path for %s failed: %s", pos.symbol, exc)
+                continue
+            if not prices:
+                continue
+            res = simulate_on_path(pos, times, prices, pip) if times else None
+            if res is None:
+                if now - pos.expiry_time < 600:
+                    continue                      # path not complete yet — next cycle
+                from engine.execution import paper_outcome
+                res = (paper_outcome(pos, prices[-1], pip), pos.entry_spot, prices[-1])
+            profit, entry, exit_spot = res
+            pos.entry_spot = entry if entry is not None else pos.entry_spot
             pos.exit_spot = exit_spot
             pos.closed_time = now
             await self.execution.settle_paper(pos, round(profit, 2))
@@ -426,11 +514,18 @@ class TradingLoop:
             self.state.candidates = [self.focus_override]
             return
 
+        open_syms = {s["symbol"] for s in ctx.active_symbols
+                     if s.get("exchange_is_open") == 1}
+        fc = self._focus_cache
+        if fc and time.time() - fc[1] < FOCUS_REUSE_S and fc[0] in open_syms:
+            ctx.focus_symbol = fc[0]
+            ctx.candidate_symbols = [fc[0]]
+            self.state.candidates = [fc[0]]
+            return
+
         await self._run_agents(self.swarm.by_squad(1), ctx)
         self.state.decisions = list(ctx.prior_decisions)
 
-        open_syms = {s["symbol"] for s in ctx.active_symbols
-                     if s.get("exchange_is_open") == 1}
         # Tally scanner recommendations weighted by confidence.
         scores: Dict[str, float] = {}
         for d in ctx.prior_decisions:
@@ -451,6 +546,8 @@ class TradingLoop:
                 ctx.focus_symbol = next(iter(open_syms), None)
             ctx.candidate_symbols = [ctx.focus_symbol] if ctx.focus_symbol else []
         self.state.candidates = ctx.candidate_symbols
+        if ctx.focus_symbol:
+            self._focus_cache = (ctx.focus_symbol, time.time())
 
     async def _load_market_data(self, ctx: MarketContext, symbol: str) -> None:
         # Pip precision for digit math.

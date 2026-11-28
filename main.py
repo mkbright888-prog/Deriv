@@ -79,7 +79,22 @@ async def _run(args: argparse.Namespace) -> int:
 
     router = LLMRouter()
     deriv = DerivClient()
-    loop = TradingLoop(deriv, router, focus_override=args.symbol)
+    from agents.registry import build_full_swarm
+    from core.memory_db import MemoryDB
+    from engine.evolution_engine import EvolutionEngine
+    from engine.war_room import WarRoom
+    from intel.external_intel import ExternalIntel
+    swarm = build_full_swarm(router)              # all 40 agents
+    loop = TradingLoop(deriv, router, swarm=swarm, focus_override=args.symbol)
+    memory_db = MemoryDB()                        # Postgres if DATABASE_URL, else SQLite
+    try:
+        await memory_db.init()
+    except Exception as exc:  # noqa: BLE001
+        log.error("Trade memory unavailable (%s) — the War Room runs without learning.", exc)
+        memory_db = None
+    intel = ExternalIntel()
+    loop.war_room = WarRoom(swarm, deriv, router, memory=memory_db, intel=intel)
+    loop.evolution = EvolutionEngine(memory_db, deriv, router, war_room=loop.war_room)
 
     # Optional cycle cap.
     if args.cycles > 0:
@@ -140,6 +155,13 @@ async def _run(args: argparse.Namespace) -> int:
             await asyncio.gather(loop.start(), dash.refresh())
     finally:
         await loop.stop()
+        try:
+            await loop.evolution.drain()
+            await intel.aclose()
+            if memory_db is not None:
+                await memory_db.close()
+        except Exception:  # noqa: BLE001
+            pass
         await deriv.close()
         await router.aclose()
 

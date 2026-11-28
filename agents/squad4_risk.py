@@ -106,6 +106,20 @@ class RiskPositionSizingAgent(BaseTradingAgent):
                 self.agent_id, "no account balance available to size a trade",
                 squad=self.squad, name=self.name, is_veto=self.is_veto)
 
+        # 2b) War Room paper exploration: learn at the minimum stake, never Kelly.
+        if ctx.extra.get("final_proposal") and ctx.extra.get("exploration"):
+            stake = round(r.min_stake, 2)
+            if stake > balance * (r.max_risk_per_trade_pct / 100.0) or stake > r.max_stake:
+                return self._veto(ctx, f"minimum stake {stake:.2f} breaks your risk caps")
+            return AgentDecision(
+                agent_id=self.agent_id, name=self.name, squad=self.squad,
+                is_veto=self.is_veto, approval=True, confidence=60.0,
+                recommended_asset=ctx.focus_symbol or "",
+                reasoning=(f"Exploration trade (paper): minimum stake {stake:.2f} "
+                           f"{ctx.currency} — Kelly is zero without a proven edge."),
+                extra={"stake": stake, "exploration": True,
+                       "win_prob": ctx.extra.get("final_win_prob")})
+
         # 3) Estimate edge: win prob from analytical consensus, odds from payout.
         p = _consensus_win_prob(ctx)
         b = _net_odds(ctx)                       # payout/stake − 1
@@ -218,6 +232,9 @@ def _consensus_win_prob(ctx: MarketContext) -> float:
     Estimate win probability from the analytical squads' approving confidence.
     Falls back to a neutral 0.5 if there are no votes yet.
     """
+    p_room = ctx.extra.get("final_win_prob")
+    if p_room is not None:                  # War Room: evidence-adjusted probability
+        return max(0.001, min(0.999, float(p_room)))
     votes = [d for d in ctx.prior_decisions if d.squad in (2, 3) and d.error is None]
     if not votes:
         return 0.5

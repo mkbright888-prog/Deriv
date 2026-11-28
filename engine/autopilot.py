@@ -37,7 +37,7 @@ log = get_logger(__name__)
 TACTICAL_KEYS = (
     "focus_symbol", "analytical_confidence_threshold", "min_payout_ratio",
     "take_profit_pct", "stop_loss_pct", "default_duration", "default_duration_unit",
-    "default_multiplier", "default_growth_rate",
+    "default_multiplier", "default_growth_rate", "war_room_support_pct",
 )
 
 # Parameter keys agents may set per trade.

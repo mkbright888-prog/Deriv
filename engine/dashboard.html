@@ -89,6 +89,14 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
 .field.byagents input,.field.byagents select{opacity:.45}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin-top:6px}
 .kv span:nth-child(odd){color:var(--muted)}
+.msg{border-left:3px solid var(--line);padding:6px 0 6px 10px;margin:6px 0}
+.msg .who{font-weight:700;font-size:13px}.msg .to{color:var(--muted);font-weight:400}
+.msg .txt{font-size:14px;margin-top:2px}
+.msg.s6{border-color:#8a5cf6}.msg.s7{border-color:#0ea5a4}.msg.s8{border-color:#d97706}.msg.s9{border-color:var(--down)}.msg.s0{border-color:var(--accent)}
+.quip{font-size:13px;color:var(--muted);font-style:italic}
+.tag{font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px;background:var(--chip);color:var(--muted);margin-left:4px}
+.tag.ex{color:var(--warn)}.tag.pr{color:var(--up)}
+.credbar{display:inline-block;height:8px;border-radius:4px;background:var(--accent);vertical-align:middle}
 </style></head>
 <body><div class="wrap">
 <div id="banner" class="banner"></div>
@@ -99,6 +107,7 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
 </header>
 <nav>
   <button data-tab="overview" class="on">Overview</button>
+  <button data-tab="warroom">War Room</button>
   <button data-tab="account">Account</button>
   <button data-tab="settings">Settings</button>
 </nav>
@@ -122,13 +131,35 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
   <div class="kv" id="apKv"></div>
 </section>
 <div class="two">
-<section class="card"><h2>20-agent vote board</h2><div id="votes" class="empty">No votes yet.</div></section>
+<section class="card"><h2>Agent vote board</h2><div id="votes" class="empty">No votes yet.</div></section>
 <div>
 <section class="card"><h2>Open positions</h2><div id="pos"></div></section>
 <section class="card"><h2>Bot trades</h2><div id="recent"></div></section>
 <section class="card"><h2>AI providers</h2><div id="llm"></div></section>
 </div></div>
 <section class="card"><h2>Log</h2><div id="log" class="log"></div></section>
+</div>
+
+<!-- ═════════════════════ WAR ROOM ═════════════════════ -->
+<div id="tab-warroom" class="tab">
+<section class="card"><h2>⚔️ The floor <span id="wrState" class="pill"></span></h2>
+  <div id="wrOutcome" class="verdict">Waiting for the first War Room session…</div>
+  <div class="kv" id="wrKv"></div>
+  <div class="small" style="margin-top:8px" id="wrPolicy"></div>
+</section>
+<div class="two">
+<section class="card"><h2>Floor debate</h2><div id="wrDebate" class="empty">No debate yet.</div></section>
+<div>
+<section class="card"><h2>Shortlist (priced &amp; policy-checked)</h2><div id="wrShort" class="empty">—</div></section>
+<section class="card"><h2>Weighted floor vote</h2><div id="wrVote" class="empty">—</div></section>
+</div></div>
+<section class="card"><h2>Veteran huddles (Squads 6–9)</h2><div id="wrQuips" class="empty">—</div></section>
+<section class="card"><h2>Post-mortems</h2><div id="wrAutopsy" class="empty">No closed War Room trades yet.</div></section>
+<div class="two">
+<section class="card"><h2>Credibility board (all 40)</h2><div id="wrBoard" class="empty">Open this tab to load.</div></section>
+<section class="card"><h2>Lessons learned</h2><div id="wrRules" class="empty">—</div></section>
+</div>
+<section class="card"><h2>Performance by contract</h2><div id="wrPerf" class="empty">—</div></section>
 </div>
 
 <!-- ═════════════════════ ACCOUNT ═════════════════════ -->
@@ -205,7 +236,10 @@ const money=(v,c)=>v==null?'—':Number(v).toLocaleString(undefined,{minimumFrac
 const signed=v=>v==null?'—':(v>=0?'+':'')+Number(v).toFixed(2);
 const dur=s=>{s=Math.max(0,s|0);const d=s/86400|0,h=(s%86400)/3600|0,m=(s%3600)/60|0;return d?`${d}d ${h}h`:h?`${h}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
 const when=t=>t?new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
-let lastOk=0, tab='overview', ctl=null, timers={};
+let lastOk=0, tab='overview', ctl=null, timers={}, lastWar=null, warMemAt=0;
+const SQUADS={1:'Squad 1 · Scanners',2:'Squad 2 · Analysts',3:'Squad 3 · Contract strategists',4:'Squad 4 · Risk & defense',5:'Squad 5 · Consensus & execution',
+  6:'Squad 6 · Digits Syndicate',7:'Squad 7 · Options Veterans',8:'Squad 8 · Intelligence & Memory',9:'Squad 9 · War Room Psychology'};
+const pct=(v,d=2)=>v==null?'—':(v>=0?'+':'')+(v*100).toFixed(d)+'%';
 
 function banner(msg,kind){const b=$('banner');if(!msg){b.style.display='none';return}
   b.textContent=msg;b.className='banner '+(kind||'err');b.style.display='block';
@@ -238,6 +272,7 @@ function showTab(name){
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='tab-'+name));
   if(name==='account'){loadControl(true)}
   if(name==='settings'){loadConfig()}
+  if(name==='warroom'){loadWarMemory()}
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 
@@ -270,7 +305,7 @@ function render(d){
   $('last').textContent=(d.focus?`Focus: ${d.focus} · `:'')+`Last action: ${d.last_action||'—'}`;
   const box=$('votes');
   if(d.decisions.length){box.className='';const frag=document.createDocumentFragment();let sq=0;
-    const names={1:'Squad 1 · Scanners',2:'Squad 2 · Analysts',3:'Squad 3 · Contract strategists',4:'Squad 4 · Risk & defense',5:'Squad 5 · Consensus & execution'};
+    const names=SQUADS;
     d.decisions.forEach(a=>{if(a.squad!==sq){sq=a.squad;frag.appendChild(el('div','squad',names[sq]||('Squad '+sq)))}
       const det=el('details','agent'),sum=el('summary');let b='abs',bt='—';
       if(a.vetoes){b='veto';bt='VETO'}else if(a.approval){b='yes';bt='YES'}else if(!a.error){b='no';bt='NO'}
@@ -291,7 +326,72 @@ function render(d){
   lg.replaceChildren(...d.logs.map(l=>{const s=el('div',l.level);s.textContent=new Date(l.t*1000).toLocaleTimeString()+'  '+l.msg;return s}));
   if(atBottom)lg.scrollTop=lg.scrollHeight;
   renderAutopilot(d.autopilot||{});
+  if(d.war_room){lastWar=d.war_room;if(tab==='warroom'){renderWar(d.war_room);if(Date.now()-warMemAt>60000)loadWarMemory()}}
   if(d.control){ctl=d.control;if(tab==='account')renderControl()}
+}
+/* ── war room ── */
+function squadOf(aid){const m={digits_:6,options_:7,intel_:8,warroom_:9};for(const k in m)if((aid||'').startsWith(k))return m[k];return 0}
+function renderWar(w){
+  const st=$('wrState');st.textContent=w.enabled?'ON':'OFF';st.className='pill '+(w.enabled?'paper':'');
+  const s=w.session||{},po=w.policy||{};
+  const o=$('wrOutcome');o.textContent=s.outcome||(s.final?'Deciding…':(s.debate&&s.debate.rationale)||'Waiting for the first War Room session…');
+  o.className='verdict '+(s.approved?'up':s.outcome?'down':'');
+  const kv=[],add=(k,v)=>kv.push(el('span',null,k),el('span',null,v));
+  if(s.symbol)add('Market',`${s.symbol} · session #${s.cycle} · ${when(s.time)}`);
+  if(s.probed!=null)add('Payout probe',`${s.priced}/${s.probed} contracts priced live`);
+  if(s.final){const f=s.final;add('Floor pick',`${f.id} ${f.contract} ${JSON.stringify(f.params)} — EV ${pct(f.ev_eff)} (model ${pct(f.ev_model)})${f.exploration?' · exploration':''}`)}
+  if(s.macro_risk)add('Macro risk',`${s.macro_risk.level}${(s.macro_risk.reasons||[]).length?' — '+s.macro_risk.reasons.join('; '):''}`);
+  if(s.regime)add('Regime',`${s.regime.regime||'—'}${s.regime.reason?' — '+s.regime.reason:''}`);
+  if(s.debate&&s.debate.source)add('Debate by',s.debate.source==='llm'?`${s.debate.provider} · ${s.debate.model} · ${s.debate.latency_ms}ms`:s.debate.source);
+  $('wrKv').replaceChildren(...kv);
+  $('wrPolicy').textContent=po.mode==='live'
+    ?`LIVE policy: evidence-adjusted EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades (or a digit payout mispricing).`
+    :`PAPER policy: may explore down to −${po.exploration_band_pct}% EV at the minimum stake to learn; LIVE will need EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades.`;
+  const deb=(s.debate&&s.debate.transcript)||[],db=$('wrDebate');
+  if(deb.length){db.className='';db.replaceChildren(...deb.map(m=>{const d=el('div','msg s'+squadOf(m.agent_id)),w=el('div','who',m.speaker);
+      if(m.to)w.appendChild(el('span','to',' → '+m.to));d.append(w,el('div','txt',m.text));return d}));
+    if(s.debate.rationale)db.appendChild(el('div','small',"Floor's call: "+s.debate.rationale))}
+  else{db.className='empty';db.textContent=(s.debate&&s.debate.rationale)||'No debate yet.'}
+  const tag=c=>{const x=el('span');if(c.exploration)x.appendChild(el('span','tag ex','explore'));if(c.proven)x.appendChild(el('span','tag pr','proven'));return x};
+  const sh=(s.shortlist||[]).concat((s.rejected||[]).slice(0,4));
+  $('wrShort').replaceChildren(table(sh,[{h:'',f:c=>c.id||'✗'},{h:'Contract',f:c=>c.contract+' '+(c.params.barrier!=null?c.params.barrier:'')+' '+(c.params.duration||'')+(c.params.duration_unit||'')},
+    {h:'Payout',r:1,f:c=>c.payout_ratio+'x'},{h:'p',r:1,f:c=>c.p_eff},{h:'EV',r:1,f:c=>el('span',c.ev_eff>0?'up':'down',pct(c.ev_eff))},
+    {h:'n',r:1,f:c=>c.evidence_n},{h:'',f:c=>c.rejected?el('span','small',c.rejected):tag(c)}]));
+  const v=s.vote;
+  if(v){const box=el('div');box.append(el('div','big',`${v.weighted_pct}% support`),el('div','small',`needs ${v.threshold_reason} · ${v.voters} voters`));
+    const rows=(v.rows||[]).filter(r=>r.support>0).sort((a,b)=>b.weight*b.confidence*b.support-a.weight*a.confidence*a.support).slice(0,10);
+    box.appendChild(table(rows,[{h:'Backer',f:r=>r.handle},{h:'w',r:1,f:r=>r.weight},{h:'Conf',r:1,f:r=>r.confidence},{h:'Support',r:1,f:r=>r.support}]));
+    $('wrVote').replaceChildren(box)}
+  const q=s.quips||[];
+  if(q.length){const f=document.createDocumentFragment();let sq=0;
+    q.forEach(a=>{if(a.squad!==sq){sq=a.squad;f.appendChild(el('div','squad',SQUADS[sq]||''))}
+      const det=el('details','agent'),sum=el('summary');let b='abs',bt='—';
+      if(a.veto&&!a.approve&&!a.error){b='veto';bt='VETO'}else if(a.approve){b='yes';bt='YES'}else if(!a.error){b='no';bt='NO'}
+      sum.append(el('span','name',a.handle),el('span','badge '+b,bt),el('span','conf',a.confidence),el('span','dir',a.contract||''));
+      const body=el('div','why');if(a.quip)body.appendChild(el('div','quip','“'+a.quip+'”'+(a.to?' → '+a.to:'')));
+      body.appendChild(el('div',null,a.error?('abstained: '+a.error):a.why));det.append(sum,body);f.appendChild(det)});
+    $('wrQuips').className='';$('wrQuips').replaceChildren(f)}
+  const au=(w.evolution&&w.evolution.autopsies)||[];
+  if(au.length){$('wrAutopsy').className='';$('wrAutopsy').replaceChildren(...au.map(a=>{const det=el('details','agent'),sum=el('summary');
+      sum.append(el('span','name',`#${a.trade_id} ${a.contract} ${a.symbol} — ${a.summary||''}`),el('span',a.won?'up':'down',signed(a.profit)));
+      const body=el('div','why');if(a.verdict)body.appendChild(el('div',null,'Verdict: '+a.verdict));
+      (a.steps||[]).forEach(x=>body.appendChild(el('div',null,'· '+x)));
+      (a.accountability||[]).forEach(x=>body.appendChild(el('div','quip',`${x.agent_id}: “${x.statement}”`)));
+      if(a.rule)body.appendChild(el('div',null,`Lesson saved (${a.rule.action}, conf ${a.rule.confidence}): ${a.rule.rule_text}`));
+      const cr=(a.credibility||[]).slice(0,5).map(c=>`${c.agent_id} ${c.delta>=0?'+':''}${c.delta}`);if(cr.length)body.appendChild(el('div','small','Credibility: '+cr.join(' · ')));
+      det.append(sum,body);return det}))}
+}
+async function loadWarMemory(){
+  warMemAt=Date.now();if(lastWar)renderWar(lastWar);
+  try{const m=await api('api/warroom/memory');
+    if(!m.ok){$('wrBoard').textContent=m.error||'unavailable';return}
+    const b=m.board.slice().sort((a,c)=>c.weight-a.weight);
+    $('wrBoard').className='';$('wrBoard').replaceChildren(table(b,[{h:'Agent',f:r=>r.handle},{h:'',f:r=>{const x=el('span','credbar');x.style.width=Math.round(r.weight/2.5*80)+'px';return x}},
+      {h:'Weight',r:1,f:r=>r.weight},{h:'Right',r:1,f:r=>r.correct},{h:'Wrong',r:1,f:r=>r.wrong},{h:'Acc',r:1,f:r=>r.accuracy==null?'—':Math.round(r.accuracy*100)+'%'}]));
+    $('wrRules').className='';$('wrRules').replaceChildren(table(m.rules,[{h:'Lesson',f:r=>r.rule_text},{h:'Action',f:r=>r.action},{h:'Conf',r:1,f:r=>Number(r.confidence).toFixed(2)},{h:'Active',f:r=>r.active?'yes':'retired'}]));
+    const perf=Object.entries(m.by_contract||{}).map(([k,v])=>({k,...v}));
+    $('wrPerf').className='';$('wrPerf').replaceChildren(table(perf,[{h:'Contract',f:r=>r.k},{h:'Trades',r:1,f:r=>r.trades},{h:'Win %',r:1,f:r=>r.win_rate==null?'—':Math.round(r.win_rate*100)+'%'},{h:'P/L',r:1,f:r=>pl(r.pnl)},{h:'ROI',r:1,f:r=>r.roi==null?'—':pct(r.roi,1)}]));
+  }catch(e){$('wrBoard').textContent='Could not load: '+e.message}
 }
 function renderAutopilot(a){
   const st=$('apState');st.textContent=a.on?'ON':'OFF';st.className='pill '+(a.on?'paper':'');

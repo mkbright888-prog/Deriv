@@ -99,7 +99,7 @@ def digit_candidates(ctx: MarketContext, digits: List[int]) -> List[Dict[str, An
         key = f"{ct}:{b}" if b is not None else ct
         payout = _payout(ctx, key)
         ev = qm.digit_ev(ct, b, 1.0, payout or 1.0, digits=digits[-1000:])
-        row = {"contract": ct, "prediction": b, "p_uniform": ev["p_uniform"],
+        row = {"key": key, "contract": ct, "prediction": b, "p_uniform": ev["p_uniform"],
                "p_estimate": ev["p_estimate"], "p_sd": ev["p_estimate_sd"],
                "observed": ev["hit_rate_observed"], "z_vs_uniform": ev["z_vs_uniform"],
                "payout_ratio": payout}
@@ -173,7 +173,7 @@ def options_candidates(ctx: MarketContext) -> Dict[str, Any]:
         if ct not in avail:
             return
         payout = _payout(ctx, key)
-        row = {"contract": ct, "horizon": f"{horizon[0]}{horizon[1]}", "p_model": _r(p, 4),
+        row = {"key": key, "contract": ct, "horizon": f"{horizon[0]}{horizon[1]}", "p_model": _r(p, 4),
                "fair_payout_ratio": _r(1 / p, 3) if p > 0 else None,
                "params": params, "payout_ratio": payout}
         if payout:
@@ -291,12 +291,12 @@ def ev_leaderboard(ctx: MarketContext) -> List[Dict[str, Any]]:
             params = {"duration": 1, "duration_unit": "t"}
             if c["prediction"] is not None:
                 params["barrier"] = c["prediction"]
-            rows.append({"contract": c["contract"], "params": params, "ev_per_1": c["ev_per_1"],
+            rows.append({"key": c["key"], "contract": c["contract"], "params": params, "ev_per_1": c["ev_per_1"],
                          "ev_lower_bound_per_1": c.get("ev_lower_bound_per_1"),
                          "p": c["p_estimate"], "payout_ratio": c["payout_ratio"], "source": "digits"})
     for c in options_brief(ctx).get("best_candidates", []) or []:
         if c.get("ev_per_1") is not None:
-            rows.append({"contract": c["contract"], "params": c["params"], "ev_per_1": c["ev_per_1"],
+            rows.append({"key": c["key"], "contract": c["contract"], "params": c["params"], "ev_per_1": c["ev_per_1"],
                          "ev_lower_bound_per_1": c["ev_per_1"], "p": c["p_model"],
                          "payout_ratio": c["payout_ratio"], "source": "options"})
     rows.sort(key=lambda r: r["ev_per_1"], reverse=True)
@@ -310,6 +310,9 @@ def room_favourite(ctx: MarketContext) -> Optional[Dict[str, Any]]:
     """The idea the room is leaning to: the EV arbitrageur's pick, else the most
     confident approving proposal from the strategist squads (3, 6, 7)."""
     cred = ctx.extra.get("credibility") or {}
+    final = ctx.extra.get("final_proposal")
+    if final:                                   # the War Room's floor decision wins
+        return dict(final)
     for d in ctx.prior_decisions:
         if d.agent_id == "intel_ev_arbitrageur" and d.extra.get("chosen"):
             return {"by": d.agent_id, **d.extra["chosen"]}

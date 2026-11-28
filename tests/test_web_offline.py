@@ -97,7 +97,9 @@ async def _run() -> None:
             for key in ("mode", "balance", "decisions", "consensus", "recent",
                         "positions", "llm", "logs", "trades"):
                 check(f"state has '{key}'", key in data)
-            check("vote board populated", len(data["decisions"]) >= 18,
+            # (the 4 scanners keep their market choice for 30 min, so a later
+            #  cycle shows 15+ votes rather than all 20)
+            check("vote board populated", len(data["decisions"]) >= 15,
                   f"{len(data['decisions'])} agents")
             check("trade history present", data["trades"]["total"] >= 1, str(data["trades"]))
             r = await client.get("/", headers=good)

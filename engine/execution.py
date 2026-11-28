@@ -59,6 +59,7 @@ class Position:
     estimated: bool = False                  # priced without a live proposal
     transaction_id: Optional[str] = None     # Deriv's id for the buy (live)
     account_id: Optional[str] = None         # Deriv account it was placed on
+    memory_id: Optional[int] = None          # trade-memory row (War Room learning)
 
     def to_row(self) -> Dict[str, Any]:
         age = (self.closed_time or time.time()) - self.entry_time
@@ -151,6 +152,96 @@ def paper_outcome(pos: "Position", exit_spot: float, pip_decimals: int) -> float
     else:
         win = False
     return (payout - stake) if win else -stake
+
+
+def _barrier(raw: Any, entry: float) -> Optional[float]:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    try:
+        v = float(txt)
+    except ValueError:
+        return None
+    return entry + v if txt[:1] in "+-" else v
+
+
+def simulate_on_path(pos: "Position", times: List[int], prices: List[float],
+                     pip_decimals: int) -> Optional[tuple]:
+    """
+    Settle a paper contract on the REAL tick path, as Deriv would:
+    entry spot = first tick after purchase; tick contracts end on the N-th tick
+    after it, time contracts on the last tick at/before expiry. Returns
+    (profit, entry_spot, exit_spot), or None while the path isn't complete yet.
+    """
+    ct = pos.contract_type.upper()
+    o = pos.overrides or {}
+    stake = pos.stake
+    payout = pos.payout if pos.payout else stake * 1.9
+    after = [(t, p) for t, p in zip(times, prices) if t > pos.entry_time]
+    if not after:
+        return None
+    entry_t, entry = after[0]
+    unit = str(o.get("duration_unit", "t"))
+    try:
+        dur = int(float(o.get("duration", 5)))
+    except (TypeError, ValueError):
+        dur = 5
+    if unit == "t":
+        path = [p for _, p in after[1:dur + 1]]
+        if len(path) < dur:
+            return None
+    else:
+        end = pos.entry_time + contract_duration_s(pos.symbol, ct, o)
+        if not after or after[-1][0] < end:
+            return None
+        path = [p for t, p in after[1:] if t <= end] or [entry]
+    exit_ = path[-1]
+    b1 = _barrier(o.get("barrier"), entry)
+    b2 = _barrier(o.get("barrier2"), entry)
+    hi, lo = (max(b1, b2), min(b1, b2)) if b1 is not None and b2 is not None else (None, None)
+    win: Optional[bool] = None
+    if ct.startswith("DIGIT"):
+        from quant.digits_and_options_math import last_digit
+        d = last_digit(exit_, pip_decimals)
+        b = int(float(o.get("barrier", o.get("digit", 5))))
+        win = {"DIGITEVEN": d % 2 == 0, "DIGITODD": d % 2 == 1, "DIGITOVER": d > b,
+               "DIGITUNDER": d < b, "DIGITMATCH": d == b, "DIGITDIFF": d != b}.get(ct, False)
+    elif ct in ("CALL", "CALLE", "RISE"):
+        win = exit_ > entry if ct != "CALLE" else exit_ >= entry
+    elif ct in ("PUT", "PUTE", "FALL"):
+        win = exit_ < entry if ct != "PUTE" else exit_ <= entry
+    elif ct == "HIGHER" and b1 is not None:
+        win = exit_ > b1
+    elif ct == "LOWER" and b1 is not None:
+        win = exit_ < b1
+    elif ct in ("ONETOUCH", "NOTOUCH") and b1 is not None:
+        touched = any((p >= b1) if b1 >= entry else (p <= b1) for p in path)
+        win = touched if ct == "ONETOUCH" else not touched
+    elif ct in ("EXPIRYRANGE", "EXPIRYMISS") and hi is not None:
+        inside = lo < exit_ < hi
+        win = inside if ct == "EXPIRYRANGE" else not inside
+    elif ct in ("RANGE", "UPORDOWN") and hi is not None:
+        stayed = all(lo < p < hi for p in path)
+        win = stayed if ct == "RANGE" else not stayed
+    elif ct in ("RUNHIGH", "RUNLOW"):
+        seq = [entry] + path
+        win = all((b > a) if ct == "RUNHIGH" else (b < a) for a, b in zip(seq, seq[1:]))
+    elif ct in ("ASIANU", "ASIAND"):
+        avg = sum([entry] + path) / (len(path) + 1)
+        win = exit_ > avg if ct == "ASIANU" else exit_ < avg
+    elif ct in ("RESETCALL", "RESETPUT"):
+        mid = path[(len(path) - 1) // 2] if path else entry
+        bar = min(entry, mid) if ct == "RESETCALL" else max(entry, mid)
+        win = exit_ > bar if ct == "RESETCALL" else exit_ < bar
+    elif ct in ("TICKHIGH", "TICKLOW"):
+        sel = int(float(o.get("selected_tick", 1)))
+        if 1 <= sel <= len(path):
+            target = path[sel - 1]
+            win = (target == max(path) and path.count(target) == 1) if ct == "TICKHIGH" \
+                else (target == min(path) and path.count(target) == 1)
+    if win is None:                              # MULT/ACCU/TURBO etc. → legacy model
+        return (paper_outcome(pos, exit_, pip_decimals), entry, exit_)
+    return ((payout - stake) if win else -stake, entry, exit_)
 
 
 class ExecutionManager:

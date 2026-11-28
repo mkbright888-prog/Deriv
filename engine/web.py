@@ -20,6 +20,7 @@ background task pings /healthz every 10 minutes so the bot keeps running.
 from __future__ import annotations
 
 import asyncio
+import json
 import base64
 import hmac
 import logging
@@ -82,6 +83,7 @@ class Dashboard:
             web.get("/api/deriv/accounts", self._api_accounts),
             web.post("/api/deriv/select", self._api_select),
             web.get("/api/deriv/activity", self._api_activity),
+            web.get("/api/warroom/memory", self._api_warroom_memory),
             web.post("/api/trading/mode", self._api_mode),
             web.post("/api/trading/stop", self._api_stop),
         ])
@@ -264,6 +266,36 @@ class Dashboard:
     async def _api_activity(self, _request: web.Request) -> web.Response:
         return await self._run(self._need_ctl().activity())
 
+    async def _api_warroom_memory(self, _request: web.Request) -> web.Response:
+        """Credibility board (all 40), lessons, recent trades — from the trade memory."""
+        wr = getattr(self.loop, "war_room", None)
+        mem = getattr(wr, "memory", None) if wr else None
+        if mem is None:
+            return web.json_response({"ok": False, "error": "trade memory not available"})
+        try:
+            cred = await mem.credibility()
+            board = []
+            for a in self.loop.swarm.all:
+                r = cred.get(a.agent_id) or {}
+                n = int(r.get("correct_calls") or 0) + int(r.get("wrong_calls") or 0)
+                board.append({"agent_id": a.agent_id, "handle": wr.handle(a.agent_id),
+                              "squad": a.squad, "veto": a.is_veto,
+                              "weight": round(float(r.get("weight") or 1.0), 3),
+                              "correct": int(r.get("correct_calls") or 0),
+                              "wrong": int(r.get("wrong_calls") or 0),
+                              "accuracy": round(r["correct_calls"] / n, 3) if n else None})
+            rules = await mem.recent_rules(30)
+            trades = await mem.query_trades(closed_only=False, limit=25)
+            for t in trades:
+                for k in ("ticks", "digits", "debate", "indicators"):
+                    t.pop(k, None)
+            by_ct = await mem.performance(group_by="contract_type")
+            return web.json_response({"ok": True, "backend": mem.backend, "board": board,
+                                      "rules": rules, "trades": trades,
+                                      "by_contract": by_ct}, dumps=lambda o: json.dumps(o, default=str))
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": str(exc)[:200]})
+
     async def _api_mode(self, request: web.Request) -> web.Response:
         b = await self._json_body(request)
         return await self._run(self._need_ctl().set_mode(str(b.get("mode", "")),
@@ -322,7 +354,20 @@ class Dashboard:
             "control": self.ctl.status() if self.ctl else None,
             "autopilot": getattr(lp, "autopilot_status", {}) or {"on": settings.autopilot},
             "models": getattr(lp.router, "models_in_use", lambda: {})(),
+            "war_room": self._war_room_state(),
         }
+
+    def _war_room_state(self) -> Dict[str, Any]:
+        lp = self.loop
+        wr = getattr(lp, "war_room", None)
+        ev = getattr(lp, "evolution", None)
+        return {"enabled": bool(settings.war_room and wr is not None),
+                "policy": {"mode": settings.trading_mode.value,
+                           "exploration_band_pct": settings.exploration_band_pct,
+                           "live_min_ev_pct": settings.live_min_ev_pct,
+                           "live_min_evidence": settings.live_min_evidence},
+                "session": wr.snapshot() if wr else {},
+                "evolution": ev.snapshot() if ev else {}}
 
     # ── serve ────────────────────────────────────────────────────────────────
     async def serve(self, port: int,

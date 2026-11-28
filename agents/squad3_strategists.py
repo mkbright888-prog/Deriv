@@ -225,6 +225,9 @@ class PayoutIVOptimizer(_StrategistBase):
         """
         min_ratio = settings.risk.min_payout_ratio
         proposals = ctx.proposals or {}
+        final = ctx.extra.get("final_proposal")
+        if final:
+            return self._war_room_check(ctx, final, proposals)
         if settings.autopilot and proposals:
             return self._expected_value_check(ctx, proposals)
         if not proposals:
@@ -264,6 +267,28 @@ class PayoutIVOptimizer(_StrategistBase):
                    "contract": best_key},
         )
 
+
+    def _war_room_check(self, ctx: MarketContext, final: Dict[str, Any],
+                        proposals: Dict[str, Any]) -> AgentDecision:
+        """Re-price the floor's pick on a fresh proposal and hold it to its policy bar."""
+        prop = proposals.get(final["contract"]) or {}
+        payout = _num(prop.get("payout"))
+        ask = _num(prop.get("ask_price"))
+        live_price = bool(payout and ask and not prop.get("estimated"))
+        ratio = payout / ask if live_price else float(final["payout_ratio"])
+        ev = float(final["p_eff"]) * ratio - 1.0
+        need = float(final["required_ev"])
+        ok = ev >= need
+        return AgentDecision(
+            agent_id=self.agent_id, name=self.name, squad=self.squad, is_veto=self.is_veto,
+            approval=ok, confidence=max(0.0, min(100.0, 60.0 + ev * 300.0)),
+            recommended_asset=ctx.focus_symbol or "", recommended_contract=final["contract"],
+            reasoning=(f"{'Fresh' if live_price else 'Probe'} price {ratio:.3f}x × p_eff "
+                       f"{final['p_eff']:.3f} → EV {ev:+.2%} vs required {need:+.2%} → "
+                       f"{'ACCEPT' if ok else 'VETO (price moved against us)'}"
+                       + (" [paper exploration]" if final.get("exploration") else "") + "."),
+            extra={"expected_value": round(ev, 4), "payout_ratio": round(ratio, 4),
+                   "required_ev": need, "contract": final["contract"]})
 
     def _expected_value_check(self, ctx: MarketContext,
                               proposals: Dict[str, Any]) -> AgentDecision:

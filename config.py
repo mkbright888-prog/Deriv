@@ -298,6 +298,16 @@ class Settings:
     # connected (public market-data mode).
     paper_balance: float = _env_float("PAPER_BALANCE", 10000.0)
 
+    # War Room (40-agent floor). Paper mode may explore contracts down to
+    # -exploration_band_pct EV at the minimum stake to build a track record;
+    # LIVE trades need an evidence-backed EV of at least live_min_ev_pct over
+    # at least live_min_evidence past trades of that contract.
+    war_room: bool = _env("WAR_ROOM", "on").lower() in ("on", "1", "true", "yes")
+    exploration_band_pct: float = _env_float("EXPLORATION_BAND_PCT", 10.0)
+    live_min_ev_pct: float = _env_float("LIVE_MIN_EV_PCT", 0.5)
+    live_min_evidence: int = int(_env_float("LIVE_MIN_EVIDENCE", 20))
+    war_room_support_pct: float = _env_float("WAR_ROOM_SUPPORT_PCT", 45.0)
+
     # Web dashboard. If set, the dashboard requires this password (HTTP Basic,
     # any username). Strongly recommended whenever the dashboard is public.
     dashboard_password: str = _env("DASHBOARD_PASSWORD", "")

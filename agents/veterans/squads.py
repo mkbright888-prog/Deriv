@@ -198,6 +198,8 @@ class FallacyGuard(VeteranAgent):
         if not fav:
             return {"approve": True, "confidence": 60.0, "why": "Nothing proposed — nothing to guard."}
         ct = str(fav.get("contract", "")).upper()
+        if fav.get("ev_eff") is not None:
+            return FallacyGuard._judge_policy(fav, ct, ctx)
         if not ct.startswith("DIGIT"):
             ev = fav.get("ev_per_1")
             if ev is not None and ev <= 0:
@@ -239,6 +241,32 @@ class FallacyGuard(VeteranAgent):
             return {"approve": False, "confidence": 95.0, "why": "VETO: " + "; ".join(reasons) + "."}
         return {"approve": True, "confidence": 75.0,
                 "why": f"{ct}: significant pattern with positive EV lower bound ({lb:+.2%})."}
+
+
+    @staticmethod
+    def _judge_policy(fav: Dict[str, Any], ct: str, ctx: MarketContext) -> Dict[str, Any]:
+        """A War Room pick: already priced and evidence-adjusted — guard the reasoning."""
+        from config import TradingMode, settings
+        text = " ".join(str(x) for x in (fav.get("reasoning"), fav.get("why")) if x)
+        if ct in ("DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER") and _DUE_WORDS.search(text):
+            runs = ((briefs.digits_brief(ctx).get("windows") or {}).get("200") or {}).get("parity_runs") or {}
+            if runs.get("p") is None or runs["p"] >= 0.05:
+                return {"approve": False, "confidence": 95.0,
+                        "why": "VETO: the floor's case says a streak is 'due' but the runs test "
+                               "shows independence — gambler's fallacy."}
+        if fav.get("exploration"):
+            if settings.trading_mode is TradingMode.LIVE:
+                return {"approve": False, "confidence": 99.0,
+                        "why": "VETO: exploration trades are paper-only; this edge isn't proven."}
+            return {"approve": True, "confidence": 60.0,
+                    "why": f"PAPER exploration of {ct}: EV_eff {fav['ev_eff']:+.2%} is inside the "
+                           f"band at minimum stake — a learning trade, not a claimed edge."}
+        if fav["ev_eff"] <= 0:
+            return {"approve": False, "confidence": 95.0,
+                    "why": f"VETO: {ct} evidence-adjusted EV {fav['ev_eff']:+.2%} ≤ 0."}
+        return {"approve": True, "confidence": 80.0,
+                "why": f"{ct}: proven edge EV_eff {fav['ev_eff']:+.2%} "
+                       f"({'payout mispricing' if fav.get('mispriced') else str(fav.get('evidence_n')) + ' trades, z=' + str(fav.get('evidence_z'))})."}
 
 
 class AutopsySurgeon(VeteranAgent):

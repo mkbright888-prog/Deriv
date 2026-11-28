@@ -120,6 +120,36 @@ class RuntimeConfig:
                   getter=lambda: "on" if settings.autopilot else "off",
                   setter=lambda v: object.__setattr__(settings, "autopilot", v == "on"))
 
+        # War Room
+        self._add(key="war_room", section="War Room", label="War Room (40 agents)",
+                  kind="choice", choices=["on", "off"],
+                  help="ON: all 40 agents debate each cycle and only priced, policy-passing "
+                       "contracts can be traded. OFF: the original 20-agent pipeline.",
+                  getter=lambda: "on" if settings.war_room else "off",
+                  setter=lambda v: object.__setattr__(settings, "war_room", v == "on"))
+        self._add(key="exploration_band_pct", section="War Room", label="Paper exploration band",
+                  kind="float", unit="% EV", min=0,
+                  help="PAPER only: the room may take contracts whose evidence-adjusted EV is "
+                       "no worse than minus this, at the minimum stake, to learn which "
+                       "contracts its timing actually beats. 0 = never explore.",
+                  getter=_get(S, "exploration_band_pct"), setter=_set(S, "exploration_band_pct"))
+        self._add(key="live_min_ev_pct", section="War Room", label="LIVE minimum edge",
+                  kind="float", unit="% EV",
+                  help="LIVE trades need an evidence-adjusted expected value of at least this "
+                       "per unit staked.",
+                  getter=_get(S, "live_min_ev_pct"), setter=_set(S, "live_min_ev_pct"))
+        self._add(key="live_min_evidence", section="War Room", label="LIVE minimum evidence",
+                  kind="int", unit="trades", min=0,
+                  help="LIVE trades need at least this many past trades of the same contract on "
+                       "the same symbol (paper or live) proving the edge. A pure payout "
+                       "mispricing on digits needs no history.",
+                  getter=_get(S, "live_min_evidence"), setter=_set(S, "live_min_evidence"))
+        self._add(key="war_room_support_pct", section="War Room", label="Room support needed",
+                  kind="float", unit="%", min=0, max=100,
+                  help="Credibility-weighted support the final proposal needs from the floor. "
+                       "With Autopilot on this adapts to results instead.",
+                  getter=_get(S, "war_room_support_pct"), setter=_set(S, "war_room_support_pct"))
+
         # Trading
         self._add(key="focus_symbol", section="Trading", label="Focus symbol",
                   kind="str", help="Trade only this symbol (e.g. R_75, 1HZ100V). "

@@ -488,6 +488,19 @@ class MemoryDB:
             [symbol, contract_type.upper() if contract_type else None, int(limit)])
         return [_row(r) for r in rows]
 
+    async def active_rules(self, symbol: Optional[str], limit: int = 40) -> List[Dict[str, Any]]:
+        """Every active rule for this symbol (any contract) plus the general ones."""
+        await self.init()
+        rows = await self.db.fetch(
+            """SELECT * FROM evolution_rules WHERE active=1 AND (symbol IS NULL OR symbol=?)
+               ORDER BY confidence DESC, created_at DESC LIMIT ?""", [symbol, int(limit)])
+        return [_row(r) for r in rows]
+
+    async def recent_rules(self, limit: int = 30) -> List[Dict[str, Any]]:
+        await self.init()
+        return [_row(r) for r in await self.db.fetch(
+            "SELECT * FROM evolution_rules ORDER BY id DESC LIMIT ?", [int(limit)])]
+
     async def rule_feedback(self, rule_id: int, *, helped: bool) -> None:
         """Rules that keep being wrong lose confidence and retire themselves."""
         await self.init()

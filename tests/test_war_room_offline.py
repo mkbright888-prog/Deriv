@@ -1,0 +1,296 @@
+"""
+tests.test_war_room_offline
+───────────────────────────
+Phase C offline: the full 40-agent War Room cycle (probe → huddles → policy
+shortlist → floor debate → squad 9 → weighted vote → trade), paper settlement
+on the real tick path, the evolution engine (vote grading, credibility, LLM
+post-mortem, noise-guarded lessons) and the LIVE policy. No network, no keys.
+
+Run:  python -m tests.test_war_room_offline
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+from config import Provider, TradingMode, settings
+from core.llm_router import LLMResult
+from core.memory_db import MemoryDB
+from agents.registry import build_full_swarm
+from engine.evolution_engine import EvolutionEngine, validate_rule
+from engine.execution import Position, simulate_on_path
+from engine.loop import TradingLoop
+from engine.war_room import WarRoom, _evidence
+from tests.test_loop_offline import FakeDerivClient
+
+
+def check(name, cond, detail=""):
+    print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+    assert cond, f"{name}: {detail}"
+
+
+class Deriv(FakeDerivClient):
+    """Fake Deriv with a house margin: every contract pays 0.95 / p (≈ −5% EV)."""
+
+    def __init__(self, mispriced_even=False):
+        super().__init__()
+        self.mispriced_even = mispriced_even
+        self.quoted = 0
+        self._t0 = time.time()
+
+    async def ticks_history(self, symbol, *, count=500, end="latest", start=None,
+                            style="candles", granularity=60):
+        if style == "candles" or start is None:
+            return await super().ticks_history(symbol, count=count, end=end, start=start,
+                                               style=style, granularity=granularity)
+        rng = np.random.default_rng(int(start) % 1000)
+        n = 40
+        prices = [round(1000 + float(x), 2) for x in np.cumsum(rng.normal(0, 0.4, n))]
+        return {"history": {"prices": prices, "times": [int(start) + 1 + i for i in range(n)]}}
+
+    async def quote_many(self, symbol, candidates, stake=1.0, concurrency=6):
+        from agents.veterans import briefs  # noqa: F401
+        out = []
+        for c in candidates:
+            self.quoted += 1
+            ct, p = c["contract_type"], c["params"]
+            b = p.get("barrier")
+            prob = {"DIGITEVEN": .5, "DIGITODD": .5, "DIGITMATCH": .1, "DIGITDIFF": .9}.get(ct)
+            if ct == "DIGITOVER":
+                prob = (9 - int(b)) / 10
+            elif ct == "DIGITUNDER":
+                prob = int(b) / 10
+            prob = prob or 0.5
+            ratio = 2.10 if (self.mispriced_even and ct == "DIGITEVEN") else round(0.95 / prob, 3)
+            if ct not in ("DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER", "DIGITMATCH",
+                          "DIGITDIFF", "CALL", "PUT"):
+                out.append({"ok": False, "error": "not offered"})
+                continue
+            out.append({"ok": True, "payout_ratio": ratio, "ask_price": 1.0, "payout": ratio})
+        return out
+
+    async def proposal(self, params, *, subscribe=False):
+        stake = float(params.get("amount", 1.0))
+        return {"id": "prop-xyz", "ask_price": stake, "payout": round(stake * 1.9, 2),
+                "spot": 1000.0}
+
+
+class Router:
+    """Huddles in character, a floor debate that replies by handle, an autopsy."""
+
+    def __init__(self, choice="C1", bad_rule=False):
+        self.choice, self.bad_rule = choice, bad_rule
+        self.calls = {"huddle": 0, "debate": 0, "autopsy": 0, "agent": 0}
+
+    async def route_json_full(self, task, system, user, *, schema_hint=None,
+                              temperature=0.2, max_tokens=1024):
+        def res(data):
+            return LLMResult(data=data, provider=Provider.GROQ, model="mock", latency_ms=1, attempts=1)
+        if schema_hint and "members" in schema_hint:
+            self.calls["huddle"] += 1
+            ids = re.findall(r'"agent_id": "([a-z0-9_]+)"', user.split("Situation:")[0])
+            return res({"members": [{"agent_id": a, "approval": True, "confidence": 75,
+                                     "recommended_asset": "R_100", "recommended_contract": "DIGITEVEN",
+                                     "parameters": {"duration": 1}, "reasoning": "EV −2.5% per brief, paper only",
+                                     "quip": "I've seen RNGs with more personality.",
+                                     "addressed_to": "#36 The Roaster"} for a in ids]})
+        if schema_hint and "transcript" in schema_hint:
+            self.calls["debate"] += 1
+            return res({"transcript": [
+                {"speaker": "#34 The Ledger", "agent_id": "intel_ev_arbitrageur", "to": "",
+                 "text": "C1 is −2.5% EV — paper only, minimum stake, we're buying data."},
+                {"speaker": "#36 The Roaster", "agent_id": "warroom_devils_advocate",
+                 "to": "#34 The Ledger", "text": "Buying data at a 2.5% discount. Bold."}],
+                "choice": self.choice, "rationale": "Cheapest lesson on the board."})
+        if schema_hint and "root_cause" in schema_hint:
+            self.calls["autopsy"] += 1
+            rule = {"action": "avoid", "rule_text": "Avoid this when entropy is high",
+                    "condition": {"all": [["entropy_200", ">", 3.0], ["made_up_key", ">", 1]]},
+                    "confidence": 0.8}
+            return res({"steps": ["entry", "exit"], "root_cause": "a fair coin landed tails",
+                        "verdict": "variance", "failed_assumptions": [],
+                        "accountability": [{"agent_id": "intel_ev_arbitrageur",
+                                            "statement": "I priced it right; it lost anyway."},
+                                           {"agent_id": "not_an_agent", "statement": "x"}],
+                        "rule": rule})
+        self.calls["agent"] += 1
+        return res({"approval": True, "confidence": 70, "recommended_asset": "R_100",
+                    "recommended_contract": "DIGITEVEN", "reasoning": "ok"})
+
+    def health_snapshot(self):
+        return {}
+
+    async def aclose(self):
+        ...
+
+
+async def make_room(tmp: Path, router, deriv):
+    swarm = build_full_swarm(router)
+    loop = TradingLoop(deriv, router, swarm=swarm, focus_override="R_100")
+    mem = MemoryDB(database_url="", sqlite_path=tmp / "mem.db", rules_json_path=tmp / "rules.json")
+    await mem.init()
+    loop.war_room = WarRoom(swarm, deriv, router, memory=mem, intel=None)
+    loop.evolution = EvolutionEngine(mem, deriv, router, war_room=loop.war_room)
+    loop._paper_start = 1000.0
+    return loop, mem
+
+
+async def _run():
+    saved = (settings.trading_mode, settings.war_room)
+    object.__setattr__(settings, "war_room", True)
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        print("== evidence-adjusted probability ==")
+        trades = [{"win": 1, "consensus": {"war_room": {"key": "CALL:5t", "p_model": 0.5}}}] * 30 + \
+                 [{"win": 0, "consensus": {"war_room": {"key": "CALL:5t", "p_model": 0.5}}}] * 10
+        n, exc, var = _evidence(trades)["CALL:5t"]
+        check("40 trades, 30 wins at p=0.5 → excess +10, z = 3.16", n == 40 and exc == 10 and
+              abs(exc / var ** .5 - 3.162) < 0.01)
+        p_eff = 0.5 + exc / (n + 30)
+        check("shrunk p_eff = 0.643 (not the raw 0.75)", abs(p_eff - 0.6429) < 1e-3, f"{p_eff:.4f}")
+
+        print("\n== paper settlement on the real tick path ==")
+        now = time.time()
+        times = [int(now) + i for i in range(1, 8)]
+        def pos(ct, **o):
+            return Position(contract_id="x", symbol="R_100", contract_type=ct, stake=1.0,
+                            buy_price=1.0, entry_time=now, payout=1.9, overrides=o)
+        px = [100.00, 100.20, 100.40, 100.10, 100.55, 100.30, 100.31]
+        r = simulate_on_path(pos("HIGHER", duration=5, duration_unit="t", barrier="+0.40"), times, px, 2)
+        check("HIGHER +0.40: exit 100.30 < barrier 100.40 → loss (old model said win)", r[0] == -1.0, str(r))
+        r = simulate_on_path(pos("ONETOUCH", duration=5, duration_unit="t", barrier="+0.50"), times, px, 2)
+        check("ONETOUCH +0.50 touched at 100.55 → win", round(r[0], 2) == 0.9, str(r))
+        r = simulate_on_path(pos("RANGE", duration=5, duration_unit="t", barrier="+0.50", barrier2="-0.50"), times, px, 2)
+        check("RANGE ±0.50 broken by 100.55 → loss", r[0] == -1.0, str(r))
+        r = simulate_on_path(pos("DIGITEVEN", duration=5, duration_unit="t"), times, px, 2)
+        check("DIGITEVEN on exit 100.30 (digit 0) → win", round(r[0], 2) == 0.9, str(r))
+        check("incomplete path → wait", simulate_on_path(pos("CALL", duration=10, duration_unit="t"),
+                                                         times, px, 2) is None)
+
+        print("\n== lessons are noise-guarded ==")
+        rule = validate_rule({"action": "avoid", "rule_text": "Avoid DIGITEVEN when entropy high",
+                              "condition": {"all": [["entropy_200", ">", 3.0], ["bogus", ">", 1]]}},
+                             {"entropy_200": 3.3}, {"symbol": "R_100", "contract_type": "DIGITEVEN"},
+                             {"prior_trades": 2, "excess_loss_z": 0.4})
+        check("'avoid' from one loss is downgraded to an unconfirmed note",
+              rule["action"] == "note" and rule["confidence"] <= 0.25, rule["rule_text"])
+        check("condition keeps only keys recorded at entry",
+              rule["condition"] == {"all": [["entropy_200", ">", 3.0]]})
+        rule = validate_rule({"action": "avoid", "rule_text": "Avoid DIGITEVEN when entropy high"},
+                             {}, {"symbol": "R_100", "contract_type": "DIGITEVEN"},
+                             {"prior_trades": 25, "excess_loss_z": 2.1})
+        check("'avoid' with statistical support (25 trades, z=2.1) is kept", rule["action"] == "avoid")
+
+        print("\n== full paper War Room cycle ==")
+        object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+        router, deriv = Router(), Deriv()
+        loop, mem = await make_room(tmp, router, deriv)
+        await loop.run_cycle()
+        wr = loop.war_room.last
+        check("payout probe priced the candidate book", wr["priced"] >= 20, f"{wr['priced']}/{wr['probed']}")
+        check("shortlist = exploration candidates (fair −5% book, no history)",
+              wr["shortlist"] and all(c["exploration"] for c in wr["shortlist"]),
+              ", ".join(f"{c['id']} {c['contract']} {c['ev_eff']:+.3f}" for c in wr["shortlist"]))
+        check("one huddle per veteran squad (4 calls for 20 veterans)", router.calls["huddle"] == 4,
+              str(router.calls))
+        check("floor debate ran once, agents reply by handle",
+              router.calls["debate"] == 1 and wr["debate"]["transcript"][1]["to"] == "#34 The Ledger")
+        check("the room's pick is the final proposal", wr["final"] and wr["final"]["id"] == "C1",
+              str((wr["final"] or {}).get("contract")))
+        dec = {d.agent_id: d for d in loop.state.decisions}
+        check("Fallacy Guard allows a PAPER exploration trade", dec["warroom_fallacy_guard"].approval,
+              dec["warroom_fallacy_guard"].reasoning[:90])
+        check("risk agent stakes the minimum for exploration",
+              dec["risk_position_sizing"].extra.get("stake") == round(settings.risk.min_stake, 2),
+              dec["risk_position_sizing"].reasoning[:80])
+        check("weighted floor vote computed", "vote" in wr and wr["vote"]["voters"] >= 20,
+              f"{wr.get('vote', {}).get('weighted_pct')}% from {wr.get('vote', {}).get('voters')}")
+        c = loop.state.consensus
+        check("trade approved & fired", c.approved and loop.execution.open_positions, c.headline())
+        pos_ = loop.execution.open_positions[0]
+        check("trade recorded in memory with all votes", pos_.memory_id is not None)
+        t = await mem.get_trade(pos_.memory_id)
+        check("…35 votes (40 − 4 scanners on a pinned market − sniper) + debate stored", len(t["votes"]) >= 35 and t["debate"],
+              f"{len(t['votes'])} votes")
+
+        print("\n== close → evolution ==")
+        pos_.entry_time -= 100
+        pos_.expiry_time = time.time() - 1
+        await loop._settle_paper_positions(None)
+        await loop.evolution.drain()
+        t = await mem.get_trade(pos_.memory_id)
+        check("trade closed and graded", t["win"] is not None and all(
+            v["correct"] is not None for v in t["votes"] if not v["abstained"]), f"profit {t['profit']}")
+        cred = await mem.credibility()
+        moved = [a for a, r in cred.items() if abs(float(r["weight"]) - 1.0) > 1e-9]
+        check("credibility moved for the voters", len(moved) >= 20, f"{len(moved)} agents updated")
+        a = t["autopsy"] or {}
+        if t["win"]:
+            check("win → deterministic reconstruction, no LLM call",
+                  a.get("verdict") == "win" and router.calls["autopsy"] == 0, a.get("summary", ""))
+        else:
+            check("loss → LLM post-mortem", router.calls["autopsy"] == 1 and a.get("root_cause"))
+            check("accountability only from real voters",
+                  all(x["agent_id"] != "not_an_agent" for x in a.get("accountability", [])))
+            check("one-loss 'avoid' saved only as an unconfirmed note",
+                  (a.get("rule_saved") or {}).get("action") == "note", str(a.get("rule_saved")))
+        snap = loop.evolution.snapshot()
+        check("dashboard sees the post-mortem", snap["autopsies"] and snap["autopsies"][0]["trade_id"] == t["id"])
+
+        print("\n== the next cycle learns from that trade ==")
+        await loop.run_cycle()
+        sh = loop.war_room.last["shortlist"] or loop.war_room.last["rejected"]
+        traded = next((x for x in sh + loop.war_room.last["rejected"] if x["key"] == t["consensus"]["war_room"]["key"]), None)
+        check("evidence n=1 on the traded contract", traded and traded["evidence_n"] == 1,
+              str(traded and {k: traded[k] for k in ("key", "p_model", "p_eff", "evidence_n")}))
+
+        print("\n== LIVE policy ==")
+        object.__setattr__(settings, "trading_mode", TradingMode.LIVE)
+        loop2, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv())
+        loop2.deriv.is_authenticated = True
+        await loop2.run_cycle()
+        w2 = loop2.war_room.last
+        check("LIVE + no proven edge → empty shortlist, no trade",
+              not w2["shortlist"] and not loop2.execution.open_positions,
+              (w2["rejected"][0]["rejected"] if w2["rejected"] else ""))
+        loop3, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv(mispriced_even=True))
+        ctx = _ctx_for(loop3)
+        await loop3._load_market_data(ctx, "R_100")
+        await loop3.war_room.prepare(ctx)
+        short, _ = loop3.war_room.shortlist(ctx)
+        check("LIVE + digit payout mispricing (EVEN at 2.10x) → proven without history",
+              short and short[0]["contract"] == "DIGITEVEN" and short[0]["proven"],
+              str(short[:1]))
+
+        print("\n== debate fallback ==")
+        object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+        loop4, _ = await make_room(Path(tempfile.mkdtemp()), Router(choice="C9"), Deriv())
+        await loop4.run_cycle()
+        d4 = loop4.war_room.last["debate"]
+        check("invalid floor choice → deterministic chair picks the top candidate",
+              d4["source"] == "fallback" and loop4.war_room.last["final"]["id"] == "C1", d4.get("error", ""))
+    finally:
+        object.__setattr__(settings, "trading_mode", saved[0])
+        object.__setattr__(settings, "war_room", saved[1])
+    print("\n✅ WAR ROOM TEST PASSED")
+
+
+def _ctx_for(loop):
+    from agents.schemas import MarketContext
+    ctx = MarketContext(timestamp=time.time(), focus_symbol="R_100", currency="USD",
+                        account_balance=1000.0)
+    ctx.active_symbols = [{"symbol": "R_100", "pip": 0.01, "exchange_is_open": 1}]
+    return ctx
+
+
+def test_war_room_offline():
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    asyncio.run(_run())
