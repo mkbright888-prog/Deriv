@@ -23,47 +23,51 @@ You type commands and press Enter (the big key).
 
 ---
 
-## Step 2 — Set up Termux
+## Step 2 — Install everything (one paste)
 
-Type each line, pressing Enter after each. Say **yes** (`y`) if it asks.
+Copy this **entire line**, long-press the Termux screen → **Paste**, press Enter.
+Say **yes** (`y`) if asked. It installs Python, Git, the GitHub login tool, and
+all the libraries (give it a few minutes):
 
 ```bash
-pkg update -y && pkg upgrade -y
-```
-```bash
-pkg install -y python git
-```
-Install the math libraries the prebuilt way (this avoids a long, failure-prone
-compile):
-```bash
-pkg install -y python-numpy python-pandas
-```
-Install the rest:
-```bash
-pip install websockets httpx python-dotenv rich
+pkg update -y && pkg upgrade -y && pkg install -y python git gh python-numpy python-pandas && pip install websockets httpx python-dotenv rich
 ```
 
-> **Pasting into Termux:** long-press the screen → **Paste**. To copy text in
-> Chrome, long-press it → Copy, then switch to Termux and paste.
+> **How to paste in Termux:** long-press the screen → **Paste**. To copy from
+> Chrome, long-press the text → Copy, then switch to Termux and paste.
 
 ---
 
-## Step 3 — Download the code
+## Step 3 — Log in to GitHub and download the code
 
-```bash
-git clone https://github.com/mkbright888-prog/Deriv.git
-```
-```bash
-cd Deriv
-```
-```bash
-git checkout ccr-7e6afbfb-239oek
-```
-Confirm you can see the files:
-```bash
-ls
-```
-You should see `main.py`, `configure.py`, and others.
+Your project is a **private** repo, so your phone has to log in to GitHub once.
+
+1. Start the login:
+   ```bash
+   gh auth login
+   ```
+   Answer the prompts with the arrow keys + Enter:
+   - *Where do you use GitHub?* → **GitHub.com**
+   - *Preferred protocol?* → **HTTPS**
+   - *Authenticate Git with your GitHub credentials?* → **Yes**
+   - *How would you like to authenticate?* → **Login with a web browser**
+   - It shows a **one-time code** (e.g. `ABCD-1234`). Note it, press Enter.
+2. Open <https://github.com/login/device> in Chrome, type that code, and
+   approve. (Sign into your GitHub account if asked.)
+3. Back in Termux you'll see *“Logged in”*. Now download the code:
+   ```bash
+   gh repo clone mkbright888-prog/Deriv && cd Deriv
+   ```
+   The clone lands on the correct branch automatically.
+4. Confirm the files are there:
+   ```bash
+   ls
+   ```
+   You should see `main.py`, `configure.py`, and others.
+
+> Already have the files and just want to (re)install the libraries? From inside
+> the `Deriv` folder you can run `bash setup-termux.sh` — it does Step 2 for you
+> and checks everything imported correctly.
 
 ---
 
