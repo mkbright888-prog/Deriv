@@ -43,6 +43,7 @@ from agents.veterans.huddle import DESK_RULES
 from agents.veterans.personas import BY_ID as PERSONA_BY_ID
 from core.contracts import is_allowed, offered, selected_contracts
 from engine.consensus import ConsensusResult
+from engine.events import bus
 from quant import digits_and_options_math as qm
 
 log = get_logger(__name__)
@@ -110,6 +111,8 @@ class WarRoom:
         self._cpu_sem = asyncio.Semaphore(1)             # maths one market at a time (RAM)
         self._quotes: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._scanned_at: Dict[str, float] = {}          # rotation: oldest first
+        self.boards: Dict[str, List[Dict[str, Any]]] = {}  # symbol → every priced candidate
+        self.standing_vetoes: Dict[Tuple[str, str], float] = {}   # (symbol, key) → until
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -234,6 +237,9 @@ class WarRoom:
         ctx.extra["_wr_session"] = sess
         self.sessions[sym] = sess
         self.last = sess
+        bus.emit("cycle", f"⚔️ War Room opens on {sym}: {len(payouts)} live prices, "
+                          f"{len(ctx.extra.get('history', {}).get('rules') or [])} lessons in memory",
+                 symbol=sym)
 
     async def _memory_context(self, sym: str) -> Dict[str, Any]:
         if self.memory is None:
@@ -308,6 +314,7 @@ class WarRoom:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Sweep couldn't read trade memory: %s", exc)
         sem = asyncio.Semaphore(SWEEP_SYMBOLS_AT_ONCE)
+        bus.emit("sweep", f"🌐 Sweeping {len(syms)} open markets at once…")
 
         async def one(s):
             async with sem:
@@ -331,10 +338,14 @@ class WarRoom:
             "from_memory": sum(r.get("cached", 0) for r in scanned),
             "quote_rate_per_s": getattr(self.deriv, "quote_rate", None),
             "rate_limited": sum(r.get("rate_limited", 0) for r in scanned),
-            "rows": sorted(({k: v for k, v in r.items() if k not in ("payouts", "candidates", "shortlist")}
+            "rows": sorted(({k: v for k, v in r.items() if k not in ("payouts", "candidates", "shortlist", "board")}
                             for r in rows), key=lambda r: (not r.get("signal"),
                                                            -((r.get("best") or {}).get("ev_eff") or -9))),
         }
+        n_sig = sum(1 for r in scanned if r.get("signal") == "edge")
+        bus.emit("sweep", f"🌐 Sweep done in {self.sweep_state['seconds']}s — "
+                          f"{self.sweep_state['markets_priced']}/{len(syms)} markets priced, "
+                          f"{self.sweep_state['quotes']} prices, {n_sig} edge signal(s)")
         log.info("Market sweep: %d open markets, %d priced, %d quotes in %.0fs.",
                  len(syms), self.sweep_state["markets_priced"], self.sweep_state["quotes"],
                  self.sweep_state["seconds"])
@@ -411,9 +422,19 @@ class WarRoom:
             if any(r.get("condition") for r in ctx.extra["history"]["rules"]):
                 ctx.extra["entry_indicators"] = await asyncio.to_thread(self.entry_indicators, ctx)
             short, rejected = await asyncio.to_thread(self.shortlist, ctx)
+        board = [{**c, "pip": ctx.pip_decimals.get(sym, 2)} for c in ctx.extra.get("_wr_board") or []]
+        if board:
+            self.boards[sym] = board
         min_ev = settings.live_min_ev_pct / 100.0
         edge = [c for c in short if c["proven"] or c["ev_eff"] >= min_ev]
         best = short[0] if short else (rejected[0] if rejected else None)
+        top = max(board, key=lambda c: c["ev_eff"]) if board else None
+        bus.emit("market", (f"🔎 {sym}: {len(payouts)}/{len(cands)} priced"
+                            + (f" ({info.get('cached', 0)} remembered)" if info.get("cached") else "")
+                            + (f" · best {top['contract']} {top['payout_ratio']}x × p {top['p_eff']} → "
+                               f"EV {top['ev_eff']:+.2%}" if top else " · nothing priceable")
+                            + (" · 🎯 EDGE" if edge else " · explore-only" if short else " · no signal")),
+                 symbol=sym)
         return {**info, "probed": len(cands), "priced": len(payouts), "shortlist": short,
                 "payouts": payouts, "candidates": cands,
                 "signal": "edge" if edge else ("explore" if short else None),
@@ -502,6 +523,7 @@ class WarRoom:
                 rejected.append(cand)
             else:
                 keep.append(cand)
+        ctx.extra["_wr_board"] = [dict(c) for c in keep + rejected]
         keep.sort(key=lambda x: x["score"], reverse=True)
         rejected.sort(key=lambda x: x["ev_eff"], reverse=True)
         top = keep[:SHORTLIST]
@@ -710,7 +732,18 @@ class WarRoom:
     async def floor(self, ctx: MarketContext) -> Optional[Dict[str, Any]]:
         """Shortlist → debate → final proposal (stored on ctx for every later agent)."""
         short, rejected = self.shortlist(ctx)
+        sym = ctx.focus_symbol
+        if short:
+            bus.emit("decision", f"📋 {sym} shortlist: " + " · ".join(
+                f"{c['id']} {c['contract']} {c['payout_ratio']}x EV {c['ev_eff']:+.2%}" for c in short),
+                symbol=sym)
         deb = await self.debate(ctx, short)
+        for m in deb.get("transcript") or []:
+            bus.emit("debate", f"{m['speaker']}" + (f" → {m['to']}" if m.get("to") else "") +
+                     f": {m['text']}", symbol=sym, agent=m.get("agent_id"))
+        if short:
+            bus.emit("decision", f"🏛 Floor's call on {sym}: "
+                                 f"{deb.get('choice') or 'PASS'} — {deb.get('rationale', '')}", symbol=sym)
         chosen = next((c for c in short if c["id"] == deb.get("choice")), None)
         if chosen:
             chosen = {**chosen, "by": "war_room", "reasoning": deb.get("rationale", "")}
@@ -735,6 +768,22 @@ class WarRoom:
         sess["outcome"] = result.headline()
         sess["approved"] = result.approved
         sess["finished"] = time.time()
+        sym = ctx.focus_symbol
+        final = ctx.extra.get("final_proposal")
+        v = sess.get("vote")
+        if v:
+            bus.emit("vote", f"🗳 {sym}: floor support {v['weighted_pct']}% from {v['voters']} voters "
+                             f"(needs {v['threshold']:.0f}%)", symbol=sym)
+        for d in ctx.prior_decisions:
+            if d.vetoes:
+                bus.emit("veto", f"⛔ {self.handle(d.agent_id)} vetoed on {sym}: {d.reasoning[:200]}",
+                         symbol=sym, agent=d.agent_id)
+        if final and any(d.vetoes and d.squad == 9 for d in ctx.prior_decisions):
+            # The psychology squad's veto stands for 30 min — the fast lane obeys it too.
+            self.standing_vetoes[(sym, final["key"])] = time.time() + 1800
+            bus.emit("veto", f"📌 Standing veto on {sym} {final['contract']} for 30 min "
+                             "(fast lane will not trade it)", symbol=sym)
+        bus.emit("decision", f"{'✅' if result.approved else '❌'} {sym}: {result.headline()}", symbol=sym)
 
     def snapshot(self) -> Dict[str, Any]:
         """The session to show: the latest finished one (or the one running)."""

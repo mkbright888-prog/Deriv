@@ -408,6 +408,14 @@ class ExecutionManager:
                 log.debug("on_close hook failed: %s", exc)
         self.closed.append(pos)
         self.positions.pop(pos.contract_id, None)
+        try:
+            from engine.events import bus
+            bus.emit("settle", f"{'✅ WON' if profit > 0 else '❌ LOST'} {pos.contract_type} {pos.symbol} "
+                               f"{profit:+.2f} ({'paper' if pos.is_paper else 'live'}, "
+                               f"{(pos.closed_time or time.time()) - pos.entry_time:.0f}s)",
+                     symbol=pos.symbol, profit=round(profit, 2))
+        except Exception:  # noqa: BLE001
+            pass
         log.info("%s CLOSED %s %s profit=%.2f (%s). Realized P/L=%.2f",
                  "[PAPER]" if pos.is_paper else "[LIVE]",
                  pos.symbol, pos.contract_type, profit, reason, self.realized_pnl)

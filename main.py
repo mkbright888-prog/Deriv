@@ -95,6 +95,8 @@ async def _run(args: argparse.Namespace) -> int:
     intel = ExternalIntel()
     loop.war_room = WarRoom(swarm, deriv, router, memory=memory_db, intel=intel)
     loop.evolution = EvolutionEngine(memory_db, deriv, router, war_room=loop.war_room)
+    from engine.fast_lane import FastLane
+    loop.fast_lane = FastLane(loop)               # millisecond execution on live prices
 
     # Optional cycle cap.
     if args.cycles > 0:

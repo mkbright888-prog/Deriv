@@ -104,6 +104,28 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
 .chip.nowr{border-style:dashed}
 details.ctr summary{cursor:pointer;list-style:none}
 details.ctr summary::-webkit-details-marker{display:none}
+.feed{font-size:13px;line-height:1.45;max-height:460px;overflow:auto;margin-top:8px}
+.feed .ev{display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--line)}
+.feed .ev .tm{color:var(--muted);font-variant-numeric:tabular-nums;font-size:11px;min-width:62px;padding-top:2px}
+.feed .ev .tx{flex:1;min-width:0;word-break:break-word}
+.feed .ev.fire .tx,.feed .ev.signal .tx{color:var(--up);font-weight:700}
+.feed .ev.veto .tx,.feed .ev.error .tx{color:var(--down)}
+.feed .ev.gate .tx{color:var(--warn)}
+.feed .ev.debate .tx,.feed .ev.huddle .tx{font-style:italic}
+.feed .ev.settle .tx{font-weight:600}
+.feed .ev.new{animation:flash 1.2s ease-out}
+@keyframes flash{from{background:var(--chip)}to{background:transparent}}
+.speed{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+@media (min-width:760px){.speed{grid-template-columns:repeat(6,1fr)}}
+.speed div{background:var(--chip);border-radius:10px;padding:8px}
+.speed b{display:block;font-size:18px;font-variant-numeric:tabular-nums}
+.speed span{font-size:11px;color:var(--muted)}
+.fchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.fchips button{font:600 12px/1 inherit;padding:7px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+.fchips button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.livedot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:4px}
+.livedot.on{background:var(--up);animation:pulse 1.5s infinite}
+@keyframes pulse{50%{opacity:.3}}
 .credbar{display:inline-block;height:8px;border-radius:4px;background:var(--accent);vertical-align:middle}
 </style></head>
 <body><div class="wrap">
@@ -137,6 +159,22 @@ details.ctr summary::-webkit-details-marker{display:none}
   <div class="small warn" id="ctrWarn" style="margin-top:8px"></div>
   <div class="savebar"><button class="btn primary block" id="ctrSave" disabled>Save contract selection</button></div>
 </details></section>
+<section class="card" id="liveCard"><h2><span class="livedot" id="liveDot"></span>⚡ Live — how the system thinks &amp; trades</h2>
+  <div class="speed">
+    <div><b id="spChecks">—</b><span>price checks / min</span></div>
+    <div><b id="spStreams">—</b><span>live prices watched</span></div>
+    <div><b id="spSignals">—</b><span>signals</span></div>
+    <div><b id="spFires">—</b><span>orders fired</span></div>
+    <div><b id="spLat">—</b><span>signal → order</span></div>
+    <div><b id="spNear">—</b><span>closest to profit</span></div>
+  </div>
+  <div class="fchips" id="fchips">
+    <button data-f="all" class="on">Everything</button><button data-f="trade">Signals &amp; orders</button>
+    <button data-f="agents">Agents &amp; debate</button><button data-f="scan">Markets &amp; prices</button>
+    <button id="feedPause">Pause</button>
+  </div>
+  <div class="feed" id="feed"><div class="empty">Connecting to the live stream…</div></div>
+</section>
 <section class="card"><h2>Consensus</h2>
   <div id="verdict" class="verdict">Waiting for the first cycle…</div>
   <div class="bar"><i id="wbar" style="width:0"></i><b id="tmark" style="left:85%"></b></div>
@@ -249,7 +287,7 @@ details.ctr summary::-webkit-details-marker{display:none}
   <div class="savebar"><button class="btn primary block" id="btnSave">Save changes</button></div>
 </div>
 
-<p class="small">Updates every 3 seconds. · <a href="logout" style="color:inherit">Sign out of dashboard</a></p>
+<p class="small">Live feed streams instantly; numbers refresh every 3 seconds. · <a href="logout" style="color:inherit">Sign out of dashboard</a></p>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -348,6 +386,7 @@ function render(d){
   lg.replaceChildren(...d.logs.map(l=>{const s=el('div',l.level);s.textContent=new Date(l.t*1000).toLocaleTimeString()+'  '+l.msg;return s}));
   if(atBottom)lg.scrollTop=lg.scrollHeight;
   renderAutopilot(d.autopilot||{});
+  renderSpeed(d.fast_lane);
   if(d.war_room){lastWar=d.war_room;if(tab==='warroom'){renderWar(d.war_room);if(Date.now()-warMemAt>60000)loadWarMemory()}}
   if(d.control){ctl=d.control;if(tab==='account')renderControl()}
 }
@@ -628,6 +667,34 @@ $('ctrSave').onclick=async()=>{const btn=$('ctrSave');btn.disabled=true;
     else banner(Object.values(j.errors||{}).join('; ')||j.error||'Could not save')}
   catch(e){banner('Could not save: '+e.message)}finally{renderContracts()}};
 loadContracts();
+/* ── live stream ── */
+const FGROUP={trade:['signal','fire','gate','settle','veto','decision'],agents:['huddle','debate','vote','veto','decision','learn','cycle'],
+  scan:['sweep','market','price','pulse']};
+let feedF='all',feedPaused=false,feedEvents=[],lastEvId=0,es=null;
+function evRow(e,isNew){const d=el('div','ev '+e.kind+(isNew?' new':''));
+  d.append(el('span','tm',new Date(e.t*1000).toLocaleTimeString(undefined,{hour12:false})),el('span','tx',e.text));return d}
+function feedShow(e){return feedF==='all'||(FGROUP[feedF]||[]).includes(e.kind)}
+function renderFeed(){const box=$('feed');const rows=feedEvents.filter(feedShow).slice(-150).reverse();
+  if(!rows.length){box.replaceChildren(el('div','empty','Nothing in this view yet.'));return}
+  box.replaceChildren(...rows.map(e=>evRow(e,false)))}
+function pushEv(e){if(e.id<=lastEvId)return;lastEvId=e.id;feedEvents.push(e);if(feedEvents.length>600)feedEvents.splice(0,feedEvents.length-600);
+  if(feedPaused||!feedShow(e))return;const box=$('feed');if(box.firstChild&&box.firstChild.className==='empty')box.replaceChildren();
+  box.insertBefore(evRow(e,true),box.firstChild);while(box.childNodes.length>150)box.removeChild(box.lastChild)}
+function connectStream(){
+  try{es=new EventSource('api/stream?after='+lastEvId);
+    es.onopen=()=>$('liveDot').className='livedot on';
+    es.onmessage=m=>{try{pushEv(JSON.parse(m.data))}catch(_){}};
+    es.onerror=()=>{$('liveDot').className='livedot';es.close();setTimeout(connectStream,3000)};
+  }catch(_){setInterval(async()=>{const j=await api('api/events?after='+lastEvId).catch(()=>null);(j&&j.events||[]).forEach(pushEv)},2000)}}
+document.querySelectorAll('#fchips [data-f]').forEach(b=>b.onclick=()=>{feedF=b.dataset.f;
+  document.querySelectorAll('#fchips [data-f]').forEach(x=>x.classList.toggle('on',x===b));renderFeed()});
+$('feedPause').onclick=()=>{feedPaused=!feedPaused;$('feedPause').textContent=feedPaused?'Resume':'Pause';$('feedPause').classList.toggle('on',feedPaused);if(!feedPaused)renderFeed()};
+function renderSpeed(f){if(!f)return;$('spChecks').textContent=f.checks_per_min;$('spStreams').textContent=f.streams+(f.streaming?'':' (polled)');
+  $('spSignals').textContent=f.signals;$('spFires').textContent=f.fires;
+  $('spLat').textContent=f.last_fire_ms!=null?f.last_fire_ms+' ms':'—';
+  const n=(f.nearest||[])[0];$('spNear').textContent=n?`${n.symbol} ${n.contract} ${(n.ev*100).toFixed(1)}%`:'—';
+  $('spNear').className=n&&n.ev>=f.need_ev?'up':''}
+connectStream();
 tick();setInterval(tick,3000);
 setInterval(()=>{if(tab==='account')loadControl(false)},5000);
 </script></body></html>

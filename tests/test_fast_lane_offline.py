@@ -1,0 +1,179 @@
+"""
+tests.test_fast_lane_offline
+────────────────────────────
+The fast lane: live price streams → instant EV re-check → guardrails → order,
+with the signal→order latency measured; and the live event stream (SSE) the
+dashboard reads. No network, no keys.
+
+Run:  python -m tests.test_fast_lane_offline
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+from config import TradingMode, settings
+from agents.registry import build_full_swarm
+from engine.events import bus
+from engine.fast_lane import FastLane
+from engine.loop import TradingLoop
+from tests.test_loop_offline import FakeDerivClient
+from tests.test_war_room_offline import Router
+
+
+def check(name, cond, detail=""):
+    print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+    assert cond, f"{name}: {detail}"
+
+
+class Stream:
+    def __init__(self):
+        self.q: asyncio.Queue = asyncio.Queue()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.q.get()
+
+    async def unsubscribe(self):
+        pass
+
+
+class StreamDeriv(FakeDerivClient):
+    """Hands out one live price stream per subscribed contract."""
+
+    def __init__(self):
+        super().__init__()
+        self.streams = {}
+
+    async def proposal(self, params, *, subscribe=False):
+        if subscribe:
+            key = (params.get("underlying_symbol") or params.get("symbol"), params["contract_type"])
+            st = self.streams[key] = Stream()
+            return st
+        stake = float(params.get("amount", 1.0))
+        ratio = 2.10 if params.get("contract_type") == "DIGITEVEN" else 1.9
+        return {"id": "p1", "ask_price": stake, "payout": round(stake * ratio, 2), "spot": 1000.0}
+
+    async def push(self, sym, ct, ratio):
+        await self.streams[(sym, ct)].q.put({"proposal": {"ask_price": 1.0, "payout": ratio, "id": "x"}})
+
+
+def cand(contract, key, p, ev, **kw):
+    return {"key": key, "contract": contract, "params": kw.pop("params", {"duration": 1, "duration_unit": "t"}),
+            "family": "digits", "payout_ratio": 1.95, "p_model": p, "p_eff": p, "ev_model": ev,
+            "ev_eff": ev, "evidence_n": 0, "evidence_z": 0.0, "proven": False, "mispriced": False,
+            "pip": 2, **kw}
+
+
+async def settle():
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+
+
+async def _run():
+    saved = (settings.trading_mode, settings.allowed_contracts)
+    object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+    try:
+        print("== event bus ==")
+        n0 = bus.seq
+        q = bus.subscribe()
+        bus.emit("signal", "test signal", symbol="R_50")
+        check("events are numbered, buffered and pushed to subscribers",
+              bus.seq == n0 + 1 and q.get_nowait()["text"] == "test signal"
+              and bus.since(n0)[0]["kind"] == "signal")
+        bus.unsubscribe(q)
+
+        print("\n== fast lane ==")
+        deriv = StreamDeriv()
+        loop = TradingLoop(deriv, Router(), swarm=build_full_swarm(Router()))
+        loop.state.balance, loop.state.running = 1000.0, True
+        fl = FastLane(loop)
+        fl.update_watchlist({"R_50": [cand("DIGITEVEN", "DIGITEVEN", 0.5, -0.025),
+                                      cand("DIGITODD", "DIGITODD", 0.5, -0.025)],
+                             "R_75": [cand("DIGITOVER", "DIGITOVER:4", 0.5, -0.03,
+                                      params={"duration": 1, "duration_unit": "t", "barrier": 4})]})
+        await settle()
+        check("watchlist streams the most promising contracts across markets",
+              len(fl.watch) == 3 and len(deriv.streams) == 3, str(list(fl.watch)))
+        await deriv.push("R_50", "DIGITEVEN", 1.95)
+        await settle()
+        check("fair price 1.95x → EV −2.5% → no signal, no order",
+              fl.stats["signals"] == 0 and not loop.execution.open_positions)
+        t = time.perf_counter()
+        await deriv.push("R_50", "DIGITEVEN", 2.10)
+        await settle()
+        check("price jumps to 2.10x → EV +5% → SIGNAL and ORDER",
+              fl.stats["fires"] == 1 and loop.execution.open_positions, str(fl.stats))
+        check("signal→order latency measured in milliseconds",
+              fl.stats["last_fire_ms"] is not None and fl.stats["last_fire_ms"] < 500,
+              f"{fl.stats['last_fire_ms']} ms")
+        pos = loop.execution.open_positions[0]
+        check("Kelly-sized within your risk caps (≤1% of balance)",
+              settings.risk.min_stake <= pos.stake <= 10.0, f"stake {pos.stake}")
+        await deriv.push("R_50", "DIGITEVEN", 2.12)
+        await settle()
+        check("no machine-gunning: same market+contract blocked (already holding / cooldown)",
+              fl.stats["fires"] == 1 and fl.stats["blocked"] >= 1)
+
+        object.__setattr__(settings, "allowed_contracts", "DIGITEVEN")
+        await deriv.push("R_50", "DIGITODD", 2.10)
+        await settle()
+        check("your contract selection blocks DIGITODD instantly", fl.stats["fires"] == 1,
+              bus.since(bus.seq - 3)[-1]["text"][:100])
+        object.__setattr__(settings, "allowed_contracts", "")
+
+        loop.war_room = type("WR", (), {"standing_vetoes": {("R_75", "DIGITOVER:4"): time.time() + 600}})()
+        await deriv.push("R_75", "DIGITOVER", 2.20)
+        await settle()
+        check("War Room standing veto is obeyed", fl.stats["fires"] == 1 and any(
+            "standing veto" in e["text"] for e in bus.since(bus.seq - 3)))
+        loop.war_room = None
+
+        object.__setattr__(settings, "trading_mode", TradingMode.LIVE)
+        await deriv.push("R_50", "DIGITODD", 2.02)
+        await settle()
+        check("LIVE: an unproven edge is blocked (needs evidence)", fl.stats["fires"] == 1 and any(
+            "LIVE needs" in e["text"] for e in bus.since(bus.seq - 3)))
+        object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+
+        snap = fl.snapshot()
+        check("dashboard speed stats", snap["checks_per_min"] >= 5 and snap["fires"] == 1
+              and snap["nearest"], json.dumps({k: snap[k] for k in ("checks_per_min", "signals", "fires", "blocked")}))
+        await fl.stop()
+
+        print("\n== live stream endpoint (SSE) ==")
+        from aiohttp.test_utils import TestClient, TestServer
+        from engine.web import Dashboard
+        object.__setattr__(settings, "dashboard_password", "")
+        dash = Dashboard(loop)
+        async with TestClient(TestServer(dash.app)) as client:
+            r = await client.get("/api/events?after=0")
+            evs = (await r.json())["events"]
+            check("/api/events returns the reasoning trail", any(e["kind"] == "fire" for e in evs),
+                  f"{len(evs)} events")
+            r = await client.get("/api/stream?after=0")
+            check("/api/stream is a Server-Sent Events stream",
+                  r.headers.get("Content-Type", "").startswith("text/event-stream"))
+            chunk = await asyncio.wait_for(r.content.readuntil(b"\n\n"), 5)
+            check("…that replays recent events immediately", b"data: " in chunk, chunk[:80].decode())
+            r.close()
+            r = await client.get("/api/state")
+            st = await r.json()
+            check("state carries fast-lane stats", st.get("fast_lane") is None or "checks_per_min" in st["fast_lane"])
+            html = await (await client.get("/")).text()
+            check("Overview has the Live panel", "liveCard" in html and "EventSource" in html)
+    finally:
+        object.__setattr__(settings, "trading_mode", saved[0])
+        object.__setattr__(settings, "allowed_contracts", saved[1])
+    print("\n✅ FAST LANE TEST PASSED")
+
+
+def test_fast_lane_offline():
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    asyncio.run(_run())

@@ -134,6 +134,14 @@ class EvolutionEngine:
             if rid:
                 await self.memory.rule_feedback(int(rid), helped=won)
             self.closed += 1
+            try:
+                from engine.events import bus
+                txt = autopsy.get("summary") or autopsy.get("root_cause") or ""
+                bus.emit("learn", f"🧠 Post-mortem #{tid} {pos.contract_type} {pos.symbol}: {txt[:200]}"
+                                  + (f" · lesson saved ({autopsy['rule_saved']['action']})"
+                                     if autopsy.get("rule_saved") else ""), symbol=pos.symbol)
+            except Exception:  # noqa: BLE001
+                pass
             self.autopsies.appendleft({
                 "trade_id": tid, "time": time.time(), "symbol": pos.symbol,
                 "contract": pos.contract_type, "profit": round(float(pos.profit), 2),

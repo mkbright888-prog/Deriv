@@ -37,6 +37,7 @@ from engine.autopilot import (PerformanceMemory, adaptive_threshold, clamp_param
                               native_limit_order, offer_for)
 from engine.consensus import ConsensusEngine, ConsensusResult
 from engine.execution import ExecutionManager
+from engine.events import bus
 
 log = get_logger(__name__)
 
@@ -44,6 +45,7 @@ log = get_logger(__name__)
 TIMEFRAMES = [60, 300, 900, 3600, 14400]
 CANDLE_COUNT = 200
 TICK_COUNT = 1000          # digit statistics use up to 1000 ticks
+SWEEP_EVERY_S = 45          # all-market sweep cadence (only stale prices re-checked)
 FOCUS_REUSE_S = 1800      # Autopilot keeps its chosen market ~30 min (saves scanner calls)
 
 
@@ -93,6 +95,9 @@ class TradingLoop:
         self.execution.on_close = self._on_close
         self.war_room = None                       # engine.war_room.WarRoom (main attaches)
         self.evolution = None                      # engine.evolution_engine.EvolutionEngine
+        self.fast_lane = None                      # engine.fast_lane.FastLane
+        self._last_sweep: Optional[tuple] = None   # (time, rows)
+        self._bg: List[asyncio.Task] = []
         self._focus_cache: Optional[tuple] = None  # (symbol, chosen_at)
         self.autopilot_status: Dict[str, Any] = {}
         self._cli_focus = focus_override           # --symbol beats the panel setting
@@ -151,6 +156,10 @@ class TradingLoop:
         log.info("Trading loop starting in %s mode (focus=%s).",
                  self.state.mode, self.focus_override or "auto-scan")
 
+        if self.war_room is not None:
+            self._bg = [asyncio.create_task(self._sweep_forever(), name="sweep")]
+            if self.fast_lane is not None:
+                self._bg.append(asyncio.create_task(self.fast_lane.pulse_forever(), name="pulse"))
         try:
             while not self._stop.is_set():
                 self.state.cycle += 1
@@ -164,6 +173,10 @@ class TradingLoop:
                 await self._sleep(settings.scan_interval_s)
         finally:
             self.state.running = False
+            for t in self._bg:
+                t.cancel()
+            if self.fast_lane is not None:
+                await self.fast_lane.stop()
             await self.execution.shutdown()
             log.info("Trading loop stopped after %d cycles.", self.state.cycle)
 
@@ -218,6 +231,7 @@ class TradingLoop:
             await self._do_reconnect()
         ctx = MarketContext(timestamp=time.time())
         ctx.currency = self.state.currency
+        bus.emit("cycle", f"🔁 War Room cycle #{self.state.cycle} starting")
         self.state.decisions = []
         self.state.consensus = None
 
@@ -310,6 +324,14 @@ class TradingLoop:
                                       "logged-in Deriv account")
             self._publish("blocked")
             return
+        tr = result.trade
+        if any(p.symbol == tr["symbol"] and p.contract_type == tr["contract_type"]
+               for p in self.execution.open_positions):
+            self.state.last_action = (f"APPROVED {tr['contract_type']} {tr['symbol']} but already "
+                                      "holding it (fast lane got there first)")
+            bus.emit("gate", "🛡 " + self.state.last_action, symbol=tr["symbol"])
+            return None
+        t0 = time.perf_counter()
         self._publish("execute")
         quotes = ctx.ticks.get(result.trade["symbol"]) or []
         if quotes:
@@ -323,23 +345,62 @@ class TradingLoop:
             self.autopilot_status["last_trade_params"] = {
                 k: v for k, v in (result.trade.get("overrides") or {}).items()}
         pos = await self.execution.execute(result.trade)
+        ms = (time.perf_counter() - t0) * 1000
         if pos is None:
             self.state.last_action = f"APPROVED but execution failed ({result.direction})"
+            bus.emit("error", f"✖ {result.trade['symbol']} {result.direction}: order failed", symbol=result.trade["symbol"])
         else:
             self.state.last_action = (
                 f"{'PAPER ' if pos.is_paper else ''}FIRED {pos.contract_type} "
                 f"{pos.symbol} stake={pos.stake:.2f}")
+            bus.emit("fire", f"⚡ {'PAPER ' if pos.is_paper else ''}BOUGHT {pos.contract_type} {pos.symbol} "
+                             f"stake {pos.stake:.2f} (War Room decision) — order {ms:.0f} ms",
+                     symbol=pos.symbol, ms=round(ms))
         self.state.realized_pnl = self.execution.realized_pnl
         self.state.positions = self.execution.open_position_rows()
         self._publish("fired")
         return pos
 
     # ── all-market sweep → parallel War Rooms ────────────────────────────────
+    async def _do_sweep(self, base: MarketContext) -> List[Dict[str, Any]]:
+        only = [self._cli_focus] if self._cli_focus else None
+        rows = await self.war_room.sweep(base, only=only)
+        self._last_sweep = (time.time(), rows)
+        if self.fast_lane is not None:
+            self.fast_lane.update_watchlist(self.war_room.boards)
+        return rows
+
+    async def _sweep_forever(self) -> None:
+        """Continuous all-market sweep, independent of the (slower) AI debates."""
+        await asyncio.sleep(1.0)
+        while not self._stop.is_set():
+            try:
+                if settings.war_room and self.war_room is not None:
+                    if not self._active_symbols:
+                        self._active_symbols = await self.deriv.active_symbols("brief")
+                        self._symbols_loaded_at = time.time()
+                    base = MarketContext(timestamp=time.time())
+                    base.currency = self.state.currency
+                    base.account_balance = self.state.balance
+                    base.active_symbols = self._active_symbols
+                    await self._do_sweep(base)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Background sweep failed: %s", exc)
+                bus.emit("error", f"Sweep failed: {str(exc)[:160]}")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=SWEEP_EVERY_S)
+            except asyncio.TimeoutError:
+                pass
+
     async def _sweep_cycle(self, base: MarketContext) -> None:
         wr = self.war_room
         self._publish("sweep")
-        only = [self._cli_focus] if self._cli_focus else None
-        rows = await wr.sweep(base, only=only)
+        if self._last_sweep and time.time() - self._last_sweep[0] < 3 * SWEEP_EVERY_S + 300:
+            rows = self._last_sweep[1]               # the background sweep is fresh
+        else:
+            rows = await self._do_sweep(base)
         if settings.autopilot:
             thr, why = adaptive_threshold(self.memory)
             self.consensus.threshold_override = thr

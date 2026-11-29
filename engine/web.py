@@ -85,6 +85,8 @@ class Dashboard:
             web.get("/api/deriv/activity", self._api_activity),
             web.get("/api/warroom/memory", self._api_warroom_memory),
             web.get("/api/contracts", self._api_contracts),
+            web.get("/api/stream", self._api_stream),
+            web.get("/api/events", self._api_events),
             web.post("/api/trading/mode", self._api_mode),
             web.post("/api/trading/stop", self._api_stop),
         ])
@@ -267,6 +269,41 @@ class Dashboard:
     async def _api_activity(self, _request: web.Request) -> web.Response:
         return await self._run(self._need_ctl().activity())
 
+    async def _api_events(self, request: web.Request) -> web.Response:
+        from engine.events import bus
+        try:
+            after = int(request.query.get("after", "0"))
+        except ValueError:
+            after = 0
+        return web.json_response({"events": bus.since(after)}, headers={"Cache-Control": "no-store"})
+
+    async def _api_stream(self, request: web.Request) -> web.StreamResponse:
+        """Server-Sent Events: every reasoning step and order, the moment it happens."""
+        from engine.events import bus
+        resp = web.StreamResponse(headers={
+            "Content-Type": "text/event-stream", "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no", "Connection": "keep-alive"})
+        await resp.prepare(request)
+        q = bus.subscribe()
+        try:
+            after = int(request.headers.get("Last-Event-ID") or request.query.get("after") or 0)
+        except ValueError:
+            after = 0
+        try:
+            for ev in bus.since(after, limit=120):
+                await resp.write(f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n".encode())
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                    await resp.write(f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n".encode())
+                except asyncio.TimeoutError:
+                    await resp.write(b": keep-alive\n\n")
+        except (ConnectionResetError, asyncio.CancelledError, RuntimeError):
+            pass
+        finally:
+            bus.unsubscribe(q)
+        return resp
+
     async def _api_contracts(self, _request: web.Request) -> web.Response:
         """Every contract the system can trade, grouped, with your selection."""
         from core.contracts import (CATALOGUE, DESCRIPTIONS, WAR_ROOM_PRICEABLE,
@@ -368,6 +405,7 @@ class Dashboard:
             "autopilot": getattr(lp, "autopilot_status", {}) or {"on": settings.autopilot},
             "models": getattr(lp.router, "models_in_use", lambda: {})(),
             "war_room": self._war_room_state(),
+            "fast_lane": (lp.fast_lane.snapshot() if getattr(lp, "fast_lane", None) else None),
         }
 
     def _war_room_state(self) -> Dict[str, Any]:
