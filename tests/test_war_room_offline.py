@@ -26,6 +26,8 @@ from engine.evolution_engine import EvolutionEngine, validate_rule
 from engine.execution import Position, simulate_on_path
 from engine.loop import TradingLoop
 from engine.war_room import WarRoom, _evidence
+import engine.war_room as _wrm
+_wrm.GRID_BUDGET = 100_000     # tests: price the whole matrix in one sweep
 from tests.test_loop_offline import FakeDerivClient
 
 
@@ -111,7 +113,8 @@ class Router:
                  "text": "C1 is −2.5% EV — paper only, minimum stake, we're buying data."},
                 {"speaker": "#36 The Roaster", "agent_id": "warroom_devils_advocate",
                  "to": "#34 The Ledger", "text": "Buying data at a 2.5% discount. Bold."}],
-                "choice": self.choice, "rationale": "Cheapest lesson on the board."})
+                "choice": self.choice, "rationale": "Cheapest lesson on the board.",
+                "search_focus": [{"contract": "NOTOUCH", "duration": "5t", "why": "thinnest margin seen"}]})
         if schema_hint and "root_cause" in schema_hint:
             self.calls["autopsy"] += 1
             rule = {"action": "avoid", "rule_text": "Avoid this when entropy is high",
@@ -158,6 +161,29 @@ async def _run():
               abs(exc / var ** .5 - 3.162) < 0.01)
         p_eff = 0.5 + exc / (n + 30)
         check("shrunk p_eff = 0.643 (not the raw 0.75)", abs(p_eff - 0.6429) < 1e-3, f"{p_eff:.4f}")
+
+        print("\n== full parameter matrix + adaptive margin learning ==")
+        from engine.param_search import ParamSearch
+        ps = ParamSearch()
+        offers = [{"contract_type": c, "min_contract_duration": "1t", "max_contract_duration": "1h"}
+                  for c in ("CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "RANGE", "UPORDOWN")]
+        g = ps.grid("R_75", 40000.0, 0.75, 2, offers, {o["contract_type"] for o in offers})
+        durs = {f"{c['params']['duration']}{c['params']['duration_unit']}" for c in g if c["contract"] == "CALL"}
+        check("every tick count 1–10 AND every window step (15s … 5m … 1h) is in the matrix",
+              {f"{t}t" for t in range(1, 11)} <= durs and {"15s", "30s", "1m", "2m", "3m", "4m", "5m", "1h"} <= durs,
+              f"{len(g)} setups; durations {sorted(durs)[:6]}…")
+        ks = {c["k"] for c in g if c["contract"] == "ONETOUCH"}
+        check("barriers searched from 0.25σ to 3σ", min(ks) == 0.25 and max(ks) == 3.0)
+        # Deriv's margin: 10% everywhere except a thin 1% pocket on NOTOUCH 3–4 ticks.
+        def margin(c):
+            return 0.01 if c["contract"] == "NOTOUCH" and c["n_ticks"] in (3, 4) else 0.10
+        seed = [c for c in g if c["contract"] in ("CALL", "NOTOUCH") and c["n_ticks"] in (1, 3, 8)][:40]
+        for c in seed:
+            ps.observe("R_75", c, 1.0 / (c["row"]["p_model"] + margin(c)))
+        picks = ps.select("R_75", g, {c["key"] for c in seed}, 12)
+        thin = sum(1 for c in picks if c["contract"] == "NOTOUCH" and c["n_ticks"] in (2, 3, 4, 5))
+        check("adaptive search sends quotes toward the thin-margin pocket it learned",
+              thin >= 8, f"{thin}/12 picks near NOTOUCH 3–4 ticks")
 
         print("\n== paper settlement on the real tick path ==")
         now = time.time()
@@ -260,9 +286,16 @@ async def _run():
         loop2.deriv.is_authenticated = True
         await loop2.run_cycle()
         sw2 = loop2.war_room.sweep_state
-        check("LIVE + no proven edge → sweep finds no signal, no War Room, no trade",
-              not any(r.get("signal") for r in sw2["rows"]) and not loop2.war_room.sessions
-              and not loop2.execution.open_positions, loop2.state.last_action)
+        check("LIVE + fair (negative-EV) book → no signal, no trade",
+              not any(r.get("signal") for r in sw2["rows"]) and not loop2.execution.open_positions,
+              loop2.state.last_action[:120])
+        rev = next(iter(loop2.war_room.sessions.values()), {})
+        check("…but the agents still convene in REVIEW mode and discuss it",
+              rev.get("debate", {}).get("transcript") and not rev.get("final"),
+              (rev.get("debate") or {}).get("rationale", "")[:100])
+        check("…and steer the matrix search (floor's search_focus applied)",
+              any(f[0] == "NOTOUCH" and f[1] == "5t" for f in loop2.war_room.search.focus),
+              str(loop2.war_room.search.focus))
         loop3, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv(mispriced_even=True))
         ctx = _ctx_for(loop3)
         await loop3._load_market_data(ctx, "R_100")

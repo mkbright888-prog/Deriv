@@ -64,6 +64,7 @@ PRICEABLE = DIGIT_TYPES | {"CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUC
                            "ASIAND", "RESETCALL", "RESETPUT", "TICKHIGH", "TICKLOW"}
 SWEEP_TIMEOUT_S = 300
 QUOTE_BATCH = 5
+GRID_BUDGET = 8               # new grid points quoted per market per sweep (adaptive)
 QUOTE_TTL_S = 3 * 3600      # payouts barely move — reuse a price 3 h (Deriv rate-limits quotes)
 UP = {"CALL", "HIGHER", "ONETOUCH", "RUNHIGH", "ASIANU", "RESETCALL", "TICKHIGH",
       "MULTUP", "TURBOSLONG", "VANILLALONGCALL", "DIGITOVER", "DIGITEVEN"}
@@ -76,6 +77,9 @@ DEBATE_SCHEMA = {
                    "(max 220 chars, cites at least one number)}"),
     "choice": "one candidate id from the shortlist (e.g. 'C1') or 'NONE'",
     "rationale": "string, 1-2 sentences, why the floor chose it (or passed)",
+    "search_focus": ("array of up to 3 objects {contract: Deriv contract type, duration: e.g. "
+                     "'3t', '5t', '2m', '5m' or '', why: string} — where in the contract matrix "
+                     "the price search should look next for a thinner Deriv margin"),
 }
 
 
@@ -115,6 +119,8 @@ class WarRoom:
         self._quotes: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._scanned_at: Dict[str, float] = {}          # rotation: oldest first
         self.boards: Dict[str, List[Dict[str, Any]]] = {}  # symbol → every priced candidate
+        from engine.param_search import ParamSearch
+        self.search = ParamSearch()                        # full parameter-matrix search
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -232,6 +238,11 @@ class WarRoom:
             ctx.extra["regimes"] = reg
         ctx.extra.update(mem)
         ctx.extra["entry_indicators"] = self.entry_indicators(ctx)
+        board = sorted(self.boards.get(sym) or [], key=lambda c: c["ev_eff"], reverse=True)
+        ctx.extra["grid_board"] = [{k: c.get(k) for k in ("contract", "params", "payout_ratio",
+                                                           "p_model", "ev_eff")} for c in board[:10]]
+        ctx.extra["grid_stats"] = {"priced_here": len(board), "learned_all_markets":
+                                   self.search.stats["learned"]}
         sess = {"cycle": self.cycles, "symbol": sym, "time": time.time(),
                 "probed": len(cands), "priced": len(payouts),
                 "macro_risk": (intel_snap or {}).get("macro_risk"),
@@ -340,6 +351,8 @@ class WarRoom:
             "from_memory": sum(r.get("cached", 0) for r in scanned),
             "quote_rate_per_s": getattr(self.deriv, "quote_rate", None),
             "rate_limited": sum(r.get("rate_limited", 0) for r in scanned),
+            "grid_points": sum(r.get("probed", 0) for r in scanned if r.get("grid")),
+            "learned_prices": self.search.stats["learned"],
             "rows": sorted(({k: v for k, v in r.items() if k not in ("payouts", "candidates", "shortlist", "board")}
                             for r in rows), key=lambda r: (not r.get("signal"),
                                                            -((r.get("best") or {}).get("ev_eff") or -9))),
@@ -386,15 +399,26 @@ class WarRoom:
             if gaps:
                 qm.TICK_SECONDS[sym] = min(60.0, max(0.5, gaps[len(gaps) // 2]))
         ctx.ticks[sym] = prices
+        sigma = qm.synthetic_sigma(sym)
+        grid_mode = sigma is not None                    # the model fits → search the matrix
         async with self._cpu_sem:
-            cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
+            if grid_mode:
+                cands = await asyncio.to_thread(
+                    self.search.grid, sym, prices[-1], sigma, ctx.pip_decimals[sym],
+                    (cf[1] or {}).get("available", []) or [], offered_set)
+            else:
+                cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
         payouts: Dict[str, Any] = {}
         now = time.time()
         for c in cands:                                  # remembered prices
             hit = self._quotes.get((sym, c["key"]))
             if hit and now - hit[0] < QUOTE_TTL_S:
                 payouts[c["key"]] = hit[1]
-        stale = [c for c in cands if c["key"] not in payouts]
+        if grid_mode:
+            # Adaptive: quote the points with the best predicted EV (+ exploration).
+            stale = self.search.select(sym, cands, set(payouts), GRID_BUDGET)
+        else:
+            stale = [c for c in cands if c["key"] not in payouts]
         info["cached"] = len(payouts)
         if stale:
             async with self._probe_sem:
@@ -411,6 +435,10 @@ class WarRoom:
                             if r.get("ok") and r.get("payout_ratio"):
                                 payouts[c["key"]] = r
                                 self._quotes[(sym, c["key"])] = (time.time(), r)
+                                if grid_mode:
+                                    self.search.observe(sym, c, float(r["payout_ratio"]))
+                            elif grid_mode and not r.get("rate_limited"):
+                                self.search.mark_failed(sym, c["key"])     # not offered — skip it
                         rows.extend(got)
                     errs = [str(r.get("error")) for r in rows if not r.get("ok") and r.get("error")
                             and not r.get("rate_limited")]
@@ -437,13 +465,16 @@ class WarRoom:
         edge = [c for c in short if c["proven"] or (c.get("model_ok") and c["ev_eff"] >= min_ev)]
         best = short[0] if short else (rejected[0] if rejected else None)
         top = max(board, key=lambda c: c["ev_eff"]) if board else None
-        bus.emit("market", (f"🔎 {sym}: {len(payouts)}/{len(cands)} priced"
+        new_q = len(payouts) - info.get("cached", 0)
+        bus.emit("market", (f"🔎 {sym}: {len(cands):,} setups in the matrix · {len(payouts)} priced"
+                            + (f" (+{new_q} new)" if new_q > 0 else "")
                             + (f" ({info.get('cached', 0)} remembered)" if info.get("cached") else "")
                             + (f" · best {top['contract']} {top['payout_ratio']}x × p {top['p_eff']} → "
                                f"EV {top['ev_eff']:+.2%}" if top else " · nothing priceable")
                             + (" · 🎯 EDGE" if edge else " · explore-only" if short else " · no signal")),
                  symbol=sym)
         return {**info, "probed": len(cands), "priced": len(payouts), "shortlist": short,
+                "grid": grid_mode,
                 "payouts": payouts, "candidates": cands,
                 "signal": "edge" if edge else ("explore" if short else None),
                 "best": {k: best[k] for k in ("contract", "params", "payout_ratio", "p_eff", "ev_eff",
@@ -460,7 +491,13 @@ class WarRoom:
             return edge[:max(1, limit)]
         explore = [r for r in rows if r.get("signal") == "explore"]
         explore.sort(key=lambda r: r["shortlist"][0]["score"], reverse=True)
-        return explore[:1]
+        if explore:
+            return explore[:1]
+        # Nothing tradeable: the room still convenes on the market closest to
+        # profit — to reason about it and steer the matrix search.
+        review = [r for r in rows if r.get("best")]
+        review.sort(key=lambda r: r["best"]["ev_eff"], reverse=True)
+        return review[:1]
 
     # ══════════════════════════════════════════════════════════════════════════
     #  2) The trading policy + shortlist
@@ -558,7 +595,8 @@ class WarRoom:
     # ══════════════════════════════════════════════════════════════════════════
     #  3) Floor debate (#40 moderates; one LLM call)
     # ══════════════════════════════════════════════════════════════════════════
-    async def debate(self, ctx: MarketContext, shortlist: List[Dict[str, Any]]) -> Dict[str, Any]:
+    async def debate(self, ctx: MarketContext, shortlist: List[Dict[str, Any]],
+                     review: bool = False) -> Dict[str, Any]:
         if not shortlist:
             return {"choice": None, "transcript": [], "source": "none",
                     "rationale": "Nothing priced passes the trading policy this cycle."}
@@ -580,9 +618,18 @@ class WarRoom:
             "minimum stake — that is how the desk builds evidence; pass on them only for a "
             "concrete reason (a matched lesson, a shock headline, a broken payload). "
             "Respond ONLY with the JSON object described."
+            + (" REVIEW SESSION: nothing on this market passes the trading policy (every EV is "
+               "below the bar), so choice MUST be 'NONE'. Debate why the book is negative here "
+               "and use search_focus to send the price search to the corner of the contract "
+               "matrix (contract type × duration × barrier) most likely to hide a thinner "
+               "Deriv margin." if review else
+               " Also suggest search_focus for where the price search should look next.")
         )
+        cov = self.search.stats if hasattr(self, "search") else {}
         user = (
             f"Mode: {mode}. Symbol: {ctx.focus_symbol}.\n"
+            f"Matrix search so far: {cov.get('learned', 0)} live prices learned across the "
+            f"contract × duration × barrier grid.\n"
             f"Situation: {json.dumps(briefs.awareness(ctx), default=str)}\n\n"
             f"Roster: {json.dumps(roster)}\n\n"
             f"Shortlist (already passed the trading policy; ev = expected profit per 1 staked; "
@@ -602,8 +649,11 @@ class WarRoom:
             transcript = self._clean_transcript(data.get("transcript"))
             choice = str(data.get("choice") or "").strip().upper()
             ids = {c["id"] for c in shortlist}
+            if review:
+                choice = "NONE"
             if choice not in ids and choice != "NONE":
                 raise ValueError(f"floor chose {choice!r}, not a shortlist id")
+            self._take_focus(data.get("search_focus"), ctx.focus_symbol)
             if not transcript:
                 raise ValueError("empty transcript")
             return {"choice": None if choice == "NONE" else choice, "transcript": transcript,
@@ -612,7 +662,28 @@ class WarRoom:
                     "latency_ms": round((time.perf_counter() - t0) * 1000)}
         except (LLMRouterError, ValueError, KeyError, TypeError) as exc:
             log.info("Floor debate fell back to the deterministic chair: %s", exc)
-            return self._fallback_debate(ctx, shortlist, str(exc))
+            fb = self._fallback_debate(ctx, shortlist, str(exc))
+            if review:
+                fb["choice"] = None
+                fb["transcript"][-1]["text"] = (f"Chair: nothing tradeable — best is {shortlist[0]['contract']} "
+                                                f"at EV {shortlist[0]['ev_eff']:+.2%}. We keep searching the matrix.")
+            return fb
+
+    def _take_focus(self, raw: Any, symbol: Optional[str]) -> None:
+        focus = []
+        for f in (raw if isinstance(raw, list) else [])[:3]:
+            if not isinstance(f, dict):
+                continue
+            ct = str(f.get("contract") or "").upper()
+            if ct not in PRICEABLE:
+                continue
+            dur = str(f.get("duration") or "").strip().lower().replace(" ", "")
+            focus.append((ct, dur, time.time() + 1800, str(f.get("why") or "")[:140]))
+        if focus:
+            self.search.focus = focus
+            bus.emit("decision", "🧭 Floor steers the matrix search → " + " · ".join(
+                f"{ct} {d or 'all durations'}" + (f" ({w})" if w else "") for ct, d, _, w in focus),
+                symbol=symbol)
 
     def _clean_transcript(self, raw: Any) -> List[Dict[str, str]]:
         out = []
@@ -749,18 +820,29 @@ class WarRoom:
         """Shortlist → debate → final proposal (stored on ctx for every later agent)."""
         short, rejected = self.shortlist(ctx)
         sym = ctx.focus_symbol
-        if short:
+        review = not short
+        if review:
+            board = sorted(ctx.extra.get("_wr_board") or [], key=lambda c: c["ev_eff"], reverse=True)[:5]
+            for i, c in enumerate(board, start=1):
+                c["id"] = f"R{i}"
+            short_for_debate = board
+            if board:
+                bus.emit("decision", f"📋 {sym} review (nothing tradeable): " + " · ".join(
+                    f"{c['id']} {c['contract']} {c['params'].get('duration')}{c['params'].get('duration_unit', '')} "
+                    f"{c['payout_ratio']}x EV {c['ev_eff']:+.2%}" for c in board), symbol=sym)
+        else:
+            short_for_debate = short
             bus.emit("decision", f"📋 {sym} shortlist: " + " · ".join(
                 f"{c['id']} {c['contract']} {c['payout_ratio']}x EV {c['ev_eff']:+.2%}" for c in short),
                 symbol=sym)
-        deb = await self.debate(ctx, short)
+        deb = await self.debate(ctx, short_for_debate, review=review)
         for m in deb.get("transcript") or []:
             bus.emit("debate", f"{m['speaker']}" + (f" → {m['to']}" if m.get("to") else "") +
                      f": {m['text']}", symbol=sym, agent=m.get("agent_id"))
-        if short:
+        if short_for_debate:
             bus.emit("decision", f"🏛 Floor's call on {sym}: "
                                  f"{deb.get('choice') or 'PASS'} — {deb.get('rationale', '')}", symbol=sym)
-        chosen = next((c for c in short if c["id"] == deb.get("choice")), None)
+        chosen = None if review else next((c for c in short if c["id"] == deb.get("choice")), None)
         if chosen:
             chosen = {**chosen, "by": "war_room", "reasoning": deb.get("rationale", "")}
             ctx.extra["final_proposal"] = chosen

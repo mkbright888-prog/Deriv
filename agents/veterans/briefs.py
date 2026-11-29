@@ -143,6 +143,8 @@ def digits_brief(ctx: MarketContext) -> Dict[str, Any]:
             "best_candidates": cands[:6],
             "priced_candidates": len(priced),
             "positive_ev_candidates": [c for c in priced if c["ev_per_1"] > 0][:3],
+            "matrix_search_best": [g for g in (ctx.extra.get("grid_board") or [])
+                                   if str(g["contract"]).startswith("DIGIT")][:6],
             "honesty_rule": ("Deriv's digits come from an audited CSPRNG. Approve a digit trade only "
                              "if a priced candidate has positive EV AND the pattern survives the "
                              "multiple-testing-corrected significance level. Otherwise say so."),
@@ -255,6 +257,9 @@ def options_brief(ctx: MarketContext) -> Dict[str, Any]:
         return {**{k: v for k, v in c.items() if k != "candidates"},
                 "best_candidates": c["candidates"][:8], "priced_candidates": len(priced),
                 "positive_ev_candidates": [r for r in priced if r["ev_per_1"] > 0][:3],
+                "matrix_search_best": [g for g in (ctx.extra.get("grid_board") or [])
+                                       if not str(g["contract"]).startswith("DIGIT")][:8],
+                "matrix_search_stats": ctx.extra.get("grid_stats"),
                 "m5_indicators": {k: ind.get(k) for k in ("rsi", "macd_hist", "bb_pct_b", "bb_bandwidth",
                                                            "atr", "zscore20", "cloud_position")},
                 "model_note": ("Probabilities assume the index follows its design volatility with no "
