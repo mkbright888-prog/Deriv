@@ -84,6 +84,7 @@ class Dashboard:
             web.post("/api/deriv/select", self._api_select),
             web.get("/api/deriv/activity", self._api_activity),
             web.get("/api/warroom/memory", self._api_warroom_memory),
+            web.get("/api/contracts", self._api_contracts),
             web.post("/api/trading/mode", self._api_mode),
             web.post("/api/trading/stop", self._api_stop),
         ])
@@ -265,6 +266,18 @@ class Dashboard:
 
     async def _api_activity(self, _request: web.Request) -> web.Response:
         return await self._run(self._need_ctl().activity())
+
+    async def _api_contracts(self, _request: web.Request) -> web.Response:
+        """Every contract the system can trade, grouped, with your selection."""
+        from core.contracts import (CATALOGUE, DESCRIPTIONS, WAR_ROOM_PRICEABLE,
+                                    selected_contracts)
+        sel = selected_contracts()
+        rows = [{"type": ct, "family": sp.family, "direction": sp.direction,
+                 "desc": DESCRIPTIONS.get(ct, sp.note or ct),
+                 "war_room": ct in WAR_ROOM_PRICEABLE,
+                 "selected": (ct in sel) if sel else True} for ct, sp in CATALOGUE.items()]
+        return web.json_response({"ok": True, "contracts": rows, "all": not sel,
+                                  "selection": sel, "war_room_on": bool(settings.war_room)})
 
     async def _api_warroom_memory(self, _request: web.Request) -> web.Response:
         """Credibility board (all 40), lessons, recent trades — from the trade memory."""

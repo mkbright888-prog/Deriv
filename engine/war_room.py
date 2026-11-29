@@ -41,7 +41,7 @@ from agents.schemas import AgentDecision, MarketContext
 from agents.veterans import briefs
 from agents.veterans.huddle import DESK_RULES
 from agents.veterans.personas import BY_ID as PERSONA_BY_ID
-from core.contracts import offered
+from core.contracts import is_allowed, offered, selected_contracts
 from engine.consensus import ConsensusResult
 from quant import digits_and_options_math as qm
 
@@ -160,6 +160,8 @@ class WarRoom:
                          "family": "options", "row": c})
         seen, out = set(), []
         for r in rows:
+            if not is_allowed(r["contract"]):
+                continue
             if r["key"] not in seen:
                 seen.add(r["key"])
                 out.append(r)
@@ -349,6 +351,9 @@ class WarRoom:
         offered_set = set(offered(cf[1]))
         if offered_set and not (offered_set & PRICEABLE):
             return {**info, "skipped": "no Digits/Options contracts here"}
+        sel = set(selected_contracts())
+        if sel and offered_set and not (offered_set & sel & PRICEABLE):
+            return {**info, "skipped": "none of your selected contracts offered here"}
         resp = await self.deriv.ticks_history(sym, count=1000, style="ticks")
         h = resp.get("history") or {}
         prices = [float(p) for p in h.get("prices") or []]

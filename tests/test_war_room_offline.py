@@ -284,6 +284,8 @@ async def _run():
         object.__setattr__(settings, "war_room", saved[1])
     print("\n== all-market sweep → parallel War Rooms ==")
     await _multi_market(tmp)
+    print("\n== your contract selection is absolute ==")
+    await _selection(tmp)
     print("\n✅ WAR ROOM TEST PASSED")
 
 
@@ -348,6 +350,45 @@ async def _multi_market(tmp):
               str([p.stake for p in loop.execution.open_positions]))
     finally:
         object.__setattr__(settings, "trading_mode", saved)
+
+
+async def _selection(tmp):
+    from core.contracts import is_allowed, parse_selection
+    saved = (settings.trading_mode, settings.allowed_contracts)
+    object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+    try:
+        check("selection parser validates & normalises", parse_selection("put, call") == ["CALL", "PUT"])
+        try:
+            parse_selection("CALL,BANANA")
+            bad = False
+        except ValueError:
+            bad = True
+        check("unknown contract rejected", bad)
+        object.__setattr__(settings, "allowed_contracts", "CALL,PUT")
+        check("is_allowed honours the selection", is_allowed("CALL") and not is_allowed("DIGITEVEN"))
+        # Deriv misprices DIGITEVEN everywhere — but the owner only allows CALL/PUT.
+        router, deriv = Router(), MultiDeriv()
+        swarm = build_full_swarm(router)
+        loop = TradingLoop(deriv, router, swarm=swarm)
+        mem = MemoryDB(database_url="", sqlite_path=tmp / "m3.db", rules_json_path=tmp / "r3.json")
+        await mem.init()
+        loop.war_room = WarRoom(swarm, deriv, router, memory=mem, intel=None)
+        loop._paper_start = 1000.0
+        await loop.run_cycle()
+        rows = [r for r in loop.war_room.sweep_state["rows"] if not r.get("skipped")]
+        bests = {(r.get("best") or {}).get("contract") for r in rows} - {None}
+        check("sweep prices ONLY the selected contracts (ignores the DIGITEVEN edge)",
+              bests <= {"CALL", "PUT"}, str(bests))
+        check("no digit trade despite the mispricing",
+              not any(p.contract_type.startswith("DIGIT") for p in loop.execution.open_positions))
+        pos = await loop.execution.execute({"symbol": "R_50", "contract_type": "DIGITEVEN",
+                                            "stake": 1.0, "overrides": {"duration": 1, "duration_unit": "t"}})
+        check("execution layer refuses a non-selected contract (no bypass)", pos is None)
+        object.__setattr__(settings, "allowed_contracts", "")
+        check("empty selection = all contracts", is_allowed("DIGITEVEN") and is_allowed("MULTUP"))
+    finally:
+        object.__setattr__(settings, "trading_mode", saved[0])
+        object.__setattr__(settings, "allowed_contracts", saved[1])
 
 
 def _ctx_for(loop):

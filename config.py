@@ -311,6 +311,11 @@ class Settings:
     # its own War Room, up to this many in parallel per cycle.
     max_war_rooms_per_cycle: int = int(_env_float("MAX_WAR_ROOMS", 3))
 
+    # YOUR contract selection (dashboard panel). Empty = every contract type.
+    # A hard rule: Autopilot and every agent work only inside it, and the
+    # execution layer refuses anything outside it.
+    allowed_contracts: str = _env("ALLOWED_CONTRACTS", "")
+
     # Web dashboard. If set, the dashboard requires this password (HTTP Basic,
     # any username). Strongly recommended whenever the dashboard is public.
     dashboard_password: str = _env("DASHBOARD_PASSWORD", "")

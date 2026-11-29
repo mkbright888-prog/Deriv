@@ -276,7 +276,12 @@ class ExecutionManager:
         currency = trade.get("currency", self.deriv.currency)
         overrides = trade.get("overrides", {})
 
-        from core.contracts import ContractError
+        from core.contracts import ContractError, is_allowed, selected_contracts
+        if not is_allowed(contract_type):
+            # Your contract selection is absolute — no agent or Autopilot bypass.
+            log.warning("Refused %s on %s: not in your selected contracts (%s).",
+                        contract_type, symbol, ", ".join(selected_contracts()))
+            return None
         try:
             params = self.sniper.build_proposal_params(
                 symbol, contract_type, stake, currency, overrides=overrides)

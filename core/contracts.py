@@ -79,6 +79,60 @@ CATALOGUE: Dict[str, Spec] = {
     "ACCU": Spec("accumulators", None, duration=False, extra=("growth_rate",)),
 }
 UNAVAILABLE = {"LBFLOATCALL", "LBFLOATPUT", "LBHIGHLOW"}
+
+# What each contract does, in plain words (the dashboard's contract panel).
+DESCRIPTIONS: Dict[str, str] = {
+    "CALL": "Rise — exit above entry", "PUT": "Fall — exit below entry",
+    "CALLE": "Rise or equal", "PUTE": "Fall or equal",
+    "HIGHER": "Ends above a barrier", "LOWER": "Ends below a barrier",
+    "ONETOUCH": "Touches a barrier", "NOTOUCH": "Never touches a barrier",
+    "EXPIRYRANGE": "Ends between two barriers", "EXPIRYRANGEE": "Ends between (incl. barriers)",
+    "EXPIRYMISS": "Ends outside two barriers", "EXPIRYMISSE": "Ends outside (incl. barriers)",
+    "RANGE": "Stays between two barriers", "UPORDOWN": "Breaks out of two barriers",
+    "ASIANU": "Exit above the tick average", "ASIAND": "Exit below the tick average",
+    "RESETCALL": "Rise, barrier may reset", "RESETPUT": "Fall, barrier may reset",
+    "RUNHIGH": "Only Ups — every tick higher", "RUNLOW": "Only Downs — every tick lower",
+    "TICKHIGH": "Chosen tick is the highest", "TICKLOW": "Chosen tick is the lowest",
+    "DIGITMATCH": "Last digit matches", "DIGITDIFF": "Last digit differs",
+    "DIGITOVER": "Last digit over N", "DIGITUNDER": "Last digit under N",
+    "DIGITEVEN": "Last digit even", "DIGITODD": "Last digit odd",
+    "VANILLALONGCALL": "Vanilla call", "VANILLALONGPUT": "Vanilla put",
+    "TURBOSLONG": "Turbo long (knock-out)", "TURBOSSHORT": "Turbo short (knock-out)",
+    "MULTUP": "Multiplier up", "MULTDOWN": "Multiplier down", "ACCU": "Accumulator",
+}
+# Contracts the War Room can price honestly (win probability × live payout).
+WAR_ROOM_PRICEABLE = {
+    "CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "EXPIRYRANGE", "EXPIRYMISS",
+    "RANGE", "UPORDOWN", "ASIANU", "ASIAND", "RESETCALL", "RESETPUT", "RUNHIGH", "RUNLOW",
+    "TICKHIGH", "TICKLOW", "DIGITMATCH", "DIGITDIFF", "DIGITOVER", "DIGITUNDER",
+    "DIGITEVEN", "DIGITODD"}
+
+
+def parse_selection(raw: Any) -> List[str]:
+    """'CALL, put' / ['CALL'] → ['CALL', 'PUT'] (validated, catalogue order)."""
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(x) for x in raw]
+    else:
+        items = str(raw or "").replace(";", ",").replace(" ", ",").split(",")
+    want = {i.strip().upper() for i in items if i.strip()}
+    bad = sorted(w for w in want if w not in CATALOGUE)
+    if bad:
+        raise ValueError(f"not a tradeable Deriv contract: {', '.join(bad)}")
+    return [c for c in CATALOGUE if c in want]
+
+
+def selected_contracts() -> List[str]:
+    """Your selection from the dashboard ([] = every contract)."""
+    from config import settings
+    try:
+        return parse_selection(settings.allowed_contracts)
+    except ValueError:
+        return []
+
+
+def is_allowed(contract_type: str) -> bool:
+    sel = selected_contracts()
+    return not sel or str(contract_type or "").upper() in sel
 DIGIT_TYPES = [k for k, v in CATALOGUE.items() if v.family == "digits"]
 
 

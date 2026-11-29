@@ -23,7 +23,9 @@ from agents.schemas import STRATEGIST_SCHEMA, AgentDecision, MarketContext
 def _available_contract_types(ctx: MarketContext) -> Set[str]:
     cf = ctx.focus_contracts()
     available = cf.get("available", []) if isinstance(cf, dict) else []
-    return {c.get("contract_type") for c in available if c.get("contract_type")}
+    from core.contracts import is_allowed
+    return {c.get("contract_type") for c in available
+            if c.get("contract_type") and is_allowed(c["contract_type"])}
 
 
 def _contract_catalogue(ctx: MarketContext, families: Set[str]) -> List[Dict[str, Any]]:
@@ -31,6 +33,9 @@ def _contract_catalogue(ctx: MarketContext, families: Set[str]) -> List[Dict[str
     cf = ctx.focus_contracts()
     rows = []
     for c in (cf.get("available", []) if isinstance(cf, dict) else []):
+        from core.contracts import is_allowed
+        if not is_allowed(str(c.get("contract_type", ""))):
+            continue                               # owner's selection is absolute
         if c.get("contract_category") in families or c.get("contract_type") in families:
             rows.append({
                 "type": c.get("contract_type"),

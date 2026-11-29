@@ -22,7 +22,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from agents.schemas import AgentDecision, MarketContext
-from core.contracts import CATALOGUE, format_offset, offered
+from core.contracts import CATALOGUE, format_offset, is_allowed, offered, selected_contracts
 from quant import digits_and_options_math as qm
 
 
@@ -66,6 +66,7 @@ def awareness(ctx: MarketContext) -> Dict[str, Any]:
         "balance": _r(ctx.account_balance, 2), "currency": ctx.currency,
         "recent_record": {k: perf.get(k) for k in ("trades", "wins", "losses", "win_rate", "pnl", "streak")},
         "open_positions": len(ctx.open_positions),
+        "contracts_allowed_by_owner": selected_contracts() or "all",
     }
 
 
@@ -96,6 +97,8 @@ def digit_candidates(ctx: MarketContext, digits: List[int]) -> List[Dict[str, An
     cands += [("DIGITMATCH", hot), ("DIGITMATCH", cold), ("DIGITDIFF", hot), ("DIGITDIFF", cold)]
     rows = []
     for ct, b in dict.fromkeys(cands):
+        if not is_allowed(ct):
+            continue
         key = f"{ct}:{b}" if b is not None else ct
         payout = _payout(ctx, key)
         ev = qm.digit_ev(ct, b, 1.0, payout or 1.0, digits=digits[-1000:])
@@ -170,7 +173,7 @@ def _options_candidates(ctx: MarketContext, horizons: List[Tuple[int, str]],
     realized = qm.realized_sigma(quotes[-300:], qm.seconds_per_tick(sym))
     sigma = design or realized or 0.5
     dec = ctx.pip()
-    avail = set(offered(ctx.focus_contracts())) or set(CATALOGUE)
+    avail = {c for c in (set(offered(ctx.focus_contracts())) or set(CATALOGUE)) if is_allowed(c)}
     rows: List[Dict[str, Any]] = []
 
     def off(x: float) -> str:

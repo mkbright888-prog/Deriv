@@ -96,6 +96,14 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
 .quip{font-size:13px;color:var(--muted);font-style:italic}
 .tag{font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px;background:var(--chip);color:var(--muted);margin-left:4px}
 .tag.ex{color:var(--warn)}.tag.pr{color:var(--up)}
+.ctr-fam{font-size:12px;color:var(--muted);font-weight:600;margin:10px 0 4px;text-transform:capitalize}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font:600 13px/1.2 inherit;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--muted);cursor:pointer;text-align:left}
+.chip small{display:block;font-weight:400;font-size:11px;opacity:.85}
+.chip.on{background:var(--accent);border-color:var(--accent);color:var(--onaccent)}
+.chip.nowr{border-style:dashed}
+details.ctr summary{cursor:pointer;list-style:none}
+details.ctr summary::-webkit-details-marker{display:none}
 .credbar{display:inline-block;height:8px;border-radius:4px;background:var(--accent);vertical-align:middle}
 </style></head>
 <body><div class="wrap">
@@ -120,6 +128,15 @@ code.copy{display:block;background:var(--chip);border-radius:8px;padding:8px 10p
   <div class="card kpi"><div class="l">Trades</div><div class="v" id="trd">—</div><div class="s" id="trds">—</div></div>
   <div class="card kpi"><div class="l">Cycle</div><div class="v" id="cyc">—</div><div class="s" id="cycs">—</div></div>
 </div>
+<section class="card" id="ctrCard"><details class="ctr" id="ctrDet">
+  <summary><h2 style="display:inline">🎯 Contracts to trade</h2> <span class="pill" id="ctrPill">…</span>
+    <div class="small" id="ctrSum" style="margin-top:4px">Loading…</div></summary>
+  <div class="small" style="margin-top:8px">Tap to choose. The agents only analyse and trade what you select — Autopilot can't override it. Nothing selected = all contracts. Dashed = the War Room can't price it honestly (traded only with the War Room off).</div>
+  <div class="row" style="margin-top:8px"><button class="btn" id="ctrAll">All</button>    <button class="btn" data-fam="digits">Digits only</button><button class="btn" data-fam="rise_fall">Rise/Fall only</button></div>
+  <div id="ctrList"></div>
+  <div class="small warn" id="ctrWarn" style="margin-top:8px"></div>
+  <div class="savebar"><button class="btn primary block" id="ctrSave" disabled>Save contract selection</button></div>
+</details></section>
 <section class="card"><h2>Consensus</h2>
   <div id="verdict" class="verdict">Waiting for the first cycle…</div>
   <div class="bar"><i id="wbar" style="width:0"></i><b id="tmark" style="left:85%"></b></div>
@@ -531,6 +548,7 @@ async function loadConfig(){
   const frag=document.createDocumentFragment();
   c.sections.forEach(s=>{const card=el('section','card');card.appendChild(el('h2',null,s.name));
     s.fields.forEach(f=>{
+      if(f.kind==='contracts')return;          /* edited in the Overview panel */
       const w=el('div','field');const id='f_'+f.key;const lab=el('label',null,f.label);lab.htmlFor=id;w.appendChild(lab);
       let inp;
       if(f.kind==='choice'){inp=el('select');f.choices.forEach(o=>{const op=el('option',null,o);op.value=o;inp.appendChild(op)});inp.value=f.value}
@@ -578,6 +596,38 @@ const qs=new URLSearchParams(location.search);
 if(qs.get('err'))banner(qs.get('err'));else if(qs.get('msg'))banner(qs.get('msg'),'ok');
 if(qs.get('tab'))showTab(qs.get('tab'));
 if(qs.toString())history.replaceState(null,'',location.pathname);
+/* ── contract selection panel ── */
+let ctrRows=[],ctrSel=new Set(),ctrSaved='';
+const FAMNAMES={rise_fall:'Rise / Fall',higher_lower:'Higher / Lower',touch:'Touch / No Touch',range:'Ranges',asian:'Asians',reset:'Resets',runs:'Only Ups / Downs',high_low_tick:'High / Low ticks',digits:'Digits',vanilla:'Vanillas',turbos:'Turbos',multipliers:'Multipliers',accumulators:'Accumulators'};
+async function loadContracts(){
+  const j=await api('api/contracts').catch(()=>null);if(!j||!j.ok)return;
+  ctrRows=j.contracts;ctrSel=new Set(j.all?[]:j.selection);ctrSaved=[...ctrSel].sort().join(',');renderContracts(j.war_room_on)}
+function renderContracts(wrOn){
+  if(wrOn!==undefined)renderContracts.wr=wrOn;wrOn=renderContracts.wr;
+  const fams={};ctrRows.forEach(r=>(fams[r.family]=fams[r.family]||[]).push(r));
+  const frag=document.createDocumentFragment();
+  Object.entries(fams).forEach(([f,rows])=>{frag.appendChild(el('div','ctr-fam',FAMNAMES[f]||f));const box=el('div','chips');
+    rows.forEach(r=>{const b=el('button','chip'+(ctrSel.has(r.type)?' on':'')+(r.war_room?'':' nowr'));b.type='button';
+      b.append(document.createTextNode(r.type),el('small',null,r.desc));
+      b.onclick=()=>{ctrSel.has(r.type)?ctrSel.delete(r.type):ctrSel.add(r.type);renderContracts()};box.appendChild(b)});
+    frag.appendChild(box)});
+  $('ctrList').replaceChildren(frag);
+  const n=ctrSel.size,pill=$('ctrPill');
+  pill.textContent=n?`${n} selected`:'ALL';pill.className='pill'+(n?' real':' paper');
+  $('ctrSum').textContent=n?'Trading only: '+[...ctrSel].join(', '):`Trading all ${ctrRows.length} contract types — tap to choose`;
+  const notWr=[...ctrSel].filter(t=>!(ctrRows.find(r=>r.type===t)||{}).war_room);
+  $('ctrWarn').textContent=wrOn&&n&&notWr.length?
+    (notWr.length===n?`⚠ The War Room can only price Digits and Options contracts honestly, so with the War Room ON nothing selected here will trade (${notWr.join(', ')}). Turn the War Room off in Settings to trade these.`
+      :`Note: with the War Room ON, ${notWr.join(', ')} won't be traded (no honest way to price them) — the rest will.`):'';
+  $('ctrSave').disabled=[...ctrSel].sort().join(',')===ctrSaved}
+$('ctrAll').onclick=()=>{ctrSel=new Set();renderContracts()};
+document.querySelectorAll('#ctrCard [data-fam]').forEach(b=>b.onclick=()=>{ctrSel=new Set(ctrRows.filter(r=>r.family===b.dataset.fam).map(r=>r.type));renderContracts()});
+$('ctrSave').onclick=async()=>{const btn=$('ctrSave');btn.disabled=true;
+  try{const j=await api('api/config',{body:{changes:{allowed_contracts:[...ctrSel].join(',')}}});
+    if(j.ok){banner(ctrSel.size?`Saved — the agents now trade only ${[...ctrSel].join(', ')}.`:'Saved — all contract types allowed.','ok');await loadContracts()}
+    else banner(Object.values(j.errors||{}).join('; ')||j.error||'Could not save')}
+  catch(e){banner('Could not save: '+e.message)}finally{renderContracts()}};
+loadContracts();
 tick();setInterval(tick,3000);
 setInterval(()=>{if(tab==='account')loadControl(false)},5000);
 </script></body></html>

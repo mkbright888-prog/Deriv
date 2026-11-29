@@ -42,6 +42,9 @@ class Field:
             v: Any = int(float(raw))
         elif self.kind == "float":
             v = float(raw)
+        elif self.kind == "contracts":
+            from core.contracts import parse_selection
+            return ",".join(parse_selection(raw))
         elif self.kind == "choice":
             v = str(raw)
             if v not in self.choices:
@@ -119,6 +122,13 @@ class RuntimeConfig:
                        "OFF: the fixed values you set here are used.",
                   getter=lambda: "on" if settings.autopilot else "off",
                   setter=lambda v: object.__setattr__(settings, "autopilot", v == "on"))
+
+        # Contracts (the panel on the Overview page)
+        self._add(key="allowed_contracts", section="Contracts", label="Contracts to trade",
+                  kind="contracts",
+                  help="Only these contract types are ever analysed or traded — Autopilot "
+                       "can't override it. Empty = all.",
+                  getter=_get(S, "allowed_contracts"), setter=_set(S, "allowed_contracts"))
 
         # War Room
         self._add(key="war_room", section="War Room", label="War Room (40 agents)",
