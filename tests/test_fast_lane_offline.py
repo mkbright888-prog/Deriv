@@ -60,7 +60,8 @@ class StreamDeriv(FakeDerivClient):
         return {"id": "p1", "ask_price": stake, "payout": round(stake * ratio, 2), "spot": 1000.0}
 
     async def push(self, sym, ct, ratio):
-        await self.streams[(sym, ct)].q.put({"proposal": {"ask_price": 1.0, "payout": ratio, "id": "x"}})
+        if (sym, ct) in self.streams:          # a setup never streamed gets no prices
+            await self.streams[(sym, ct)].q.put({"proposal": {"ask_price": 1.0, "payout": ratio, "id": "x"}})
 
 
 def cand(contract, key, p, ev, **kw):
@@ -151,11 +152,21 @@ async def _run():
         check("one plain-English notice in the feed, orders unaffected",
               any("rate limit" in e["text"] and "orders unaffected" in e["text"] for e in bus.since(bus.seq - 5)))
 
+        print("\n== stream slots go only to tradeable setups ==")
+        fl2 = FastLane(loop)
+        fl2.update_watchlist({"CRASH600": [cand("PUT", "PUT:5m", 0.5, 0.35, family="options", model_ok=False,
+                                                params={"duration": 5, "duration_unit": "m"})],
+                              "R_10": [cand("DIGITEVEN", "DIGITEVEN", 0.5, -0.025)]})
+        check("untrusted CRASH600 '+35%' gets no stream slot; R_10 does",
+              list(fl2.watch) == [("R_10", "DIGITEVEN")], str(list(fl2.watch)))
+        await fl2.stop()
+
         print("\n== model validity ==")
-        fl.update_watchlist({"RDBULL": [cand("NOTOUCH", "NOTOUCH:5t", 0.768, 0.011, family="options",
-                                                 model_ok=False,
-                                                 params={"duration": 5, "duration_unit": "t", "barrier": "+1.0"})],
-                             **{s: [dict(v, symbol=None) for v in []] for s in []}})
+        rd = cand("NOTOUCH", "NOTOUCH:5t", 0.768, 0.011, family="options", model_ok=False,
+                  params={"duration": 5, "duration_unit": "t", "barrier": "+1.0"})
+        k_rd = ("RDBULL", "NOTOUCH:5t")
+        fl.watch[k_rd] = {**rd, "symbol": "RDBULL"}          # e.g. kept from an older board
+        fl._tasks[k_rd] = asyncio.create_task(fl._watch(k_rd))
         await settle()
         f0 = fl.stats["fires"]
         await deriv.push("RDBULL", "NOTOUCH", 1.47)

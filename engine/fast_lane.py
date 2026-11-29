@@ -85,8 +85,14 @@ class FastLane:
         pool = []
         for sym, rows in boards.items():
             for c in rows:
-                if is_allowed(c["contract"]) and c.get("payout_ratio"):
-                    pool.append({**c, "symbol": sym})
+                if not (is_allowed(c["contract"]) and c.get("payout_ratio")):
+                    continue
+                # Don't spend stream slots on setups that can never trade: an index
+                # where the maths doesn't fit, unless our own trades have proven it.
+                proven_by_trades = c.get("evidence_n", 0) >= 20 and c.get("evidence_z", 0) >= 1.645
+                if c.get("model_ok") is False and not proven_by_trades:
+                    continue
+                pool.append({**c, "symbol": sym})
         pool.sort(key=lambda c: c["ev_eff"], reverse=True)
         want = {(c["symbol"], c["key"]): c for c in pool[:WATCH_MAX]}
         for k in list(self.watch):
