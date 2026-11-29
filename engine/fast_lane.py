@@ -67,6 +67,9 @@ class FastLane:
         self._cooldown: Dict[Tuple[str, str], float] = {}
         self._firing: set = set()
         self._gate_said: Dict[Tuple[str, str], Tuple[str, float, int]] = {}   # de-spam
+        self._backoff: Dict[Tuple[str, str], int] = {}      # consecutive stream failures
+        self._refusals = 0
+        self._refusal_said = 0.0
         self.stream_ok = True                 # False → poll instead of subscribing
         self.stats = {"checks": 0, "updates": 0, "signals": 0, "fires": 0, "blocked": 0,
                       "last_fire_ms": None, "avg_fire_ms": None, "started": time.time(),
@@ -125,30 +128,49 @@ class FastLane:
                 return
             if self.stream_ok:
                 sub = None
+                got_price = False
+                refused = None
                 try:
+                    slot = getattr(deriv, "_quote_slot", None)
+                    if slot is not None:
+                        await slot()             # open streams at Deriv's pace, not all at once
                     sub = await deriv.proposal(payload, subscribe=True)
                     async for frame in sub:
                         if k not in self.watch:
                             break
                         if frame.get("error"):
-                            raise RuntimeError(str(frame["error"].get("message", frame["error"]))[:120])
-                        prop = frame.get("proposal") or {}
-                        await self._on_price(k, prop)
+                            refused = frame["error"]
+                            break
+                        got_price = True
+                        await self._on_price(k, frame.get("proposal") or {})
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    msg = str(exc)
-                    if "RateLimit" in msg or "limit" in msg.lower():
-                        self.stream_ok = False
-                        bus.emit("error", f"Deriv limits live price streams ({msg[:80]}) — fast "
-                                          "lane switches to paced polling.")
-                    await asyncio.sleep(3.0)
+                    refused = {"code": "error", "message": str(exc)[:120]}
                 finally:
                     if sub is not None:
                         try:
                             await sub.unsubscribe()
                         except Exception:  # noqa: BLE001
                             pass
+                # Never retry instantly — back off, longer each time Deriv refuses.
+                if got_price:
+                    self._backoff[k] = 0
+                n = self._backoff.get(k, 0) + 1
+                self._backoff[k] = n
+                wait = min(60.0, 5.0 * (2 ** (n - 1))) if refused else 2.0
+                if refused and refused.get("code") == "RateLimit":
+                    self._refusals += 1
+                    if time.time() - self._refusal_said > 60:
+                        self._refusal_said = time.time()
+                        bus.emit("error", f"Deriv rate limit: some live price streams refused — "
+                                          f"retrying gradually ({self._refusals} refusals so far, "
+                                          "orders unaffected)")
+                elif refused and refused.get("code") not in (None, "RateLimit"):
+                    if n >= 4:                   # e.g. contract not offered — stop watching it
+                        self._drop(k)
+                        return
+                await asyncio.sleep(wait)
             else:
                 try:
                     rows = await deriv.quote_many(sym, [{"contract_type": item["contract"],
@@ -321,7 +343,9 @@ class FastLane:
         near = sorted((v for v in self.watch.values() if v.get("live_ev") is not None
                        and v.get("model_ok") is not False),
                       key=lambda v: v["live_ev"], reverse=True)
-        return {"streams": len(self.watch), "streaming": self.stream_ok,
+        live = sum(1 for v in self.watch.values() if v.get("live_at") and now - v["live_at"] < 120)
+        return {"streams": len(self.watch), "streams_live": live, "refusals": self._refusals,
+                "streaming": self.stream_ok,
                 "checks_per_min": len(win), "updates": self.stats["updates"],
                 "signals": self.stats["signals"], "fires": self.stats["fires"],
                 "blocked": self.stats["blocked"], "last_fire_ms": self.stats["last_fire_ms"],

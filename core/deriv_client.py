@@ -448,8 +448,15 @@ class DerivClient:
             sub = self._subs[req_id]
             if "error" in msg:
                 err = msg["error"]
-                log.warning("Subscription %s error [%s]: %s",
-                            sub.id, err.get("code"), err.get("message"))
+                now = time.time()
+                code = err.get("code")
+                # Rate-limit refusals come in bursts — log once a minute, not per stream.
+                if code != "RateLimit" or now - self._ratelimit_logged > 60:
+                    log.warning("Subscription %s error [%s]: %s%s", sub.id, code, err.get("message"),
+                                " (further rate-limit refusals muted for 60 s)" if code == "RateLimit" else "")
+                    if code == "RateLimit":
+                        self._ratelimit_logged = now
+                asyncio.create_task(sub._put(msg))          # let the consumer see why
                 asyncio.create_task(sub._put(_STREAM_SENTINEL))
                 self._subs.pop(req_id, None)
                 if sub.id:
@@ -724,6 +731,7 @@ class DerivClient:
     QUOTE_RATE_MIN, QUOTE_RATE_MAX = 0.3, 8.0
     _quote_rate: float = 2.0
     _quote_next: float = 0.0
+    _ratelimit_logged: float = 0.0
 
     async def _quote_slot(self) -> None:
         now = time.monotonic()

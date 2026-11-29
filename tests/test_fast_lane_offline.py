@@ -47,9 +47,11 @@ class StreamDeriv(FakeDerivClient):
     def __init__(self):
         super().__init__()
         self.streams = {}
+        self.subscribes = 0
 
     async def proposal(self, params, *, subscribe=False):
         if subscribe:
+            self.subscribes += 1
             key = (params.get("underlying_symbol") or params.get("symbol"), params["contract_type"])
             st = self.streams[key] = Stream()
             return st
@@ -137,6 +139,16 @@ async def _run():
               fl.stats["fires"] == 3, bus.since(bus.seq - 2)[-1]["text"][:120])
         deriv.is_authenticated = False
         object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+
+        print("\n== Deriv refuses a stream (rate limit) ==")
+        before = deriv.subscribes
+        await deriv.streams[("R_75", "DIGITOVER")].q.put(
+            {"error": {"code": "RateLimit", "message": "You have reached the rate limit for proposal."}})
+        await asyncio.sleep(0.6)
+        check("refused stream backs off (no instant retry storm)", deriv.subscribes - before == 0,
+              f"{deriv.subscribes - before} re-subscribes in 0.6 s")
+        check("one plain-English notice in the feed, orders unaffected",
+              any("rate limit" in e["text"] and "orders unaffected" in e["text"] for e in bus.since(bus.seq - 5)))
 
         print("\n== model validity ==")
         fl.update_watchlist({"RDBULL": [cand("NOTOUCH", "NOTOUCH:5t", 0.768, 0.011, family="options",

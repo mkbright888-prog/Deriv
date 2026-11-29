@@ -689,7 +689,7 @@ function connectStream(){
 document.querySelectorAll('#fchips [data-f]').forEach(b=>b.onclick=()=>{feedF=b.dataset.f;
   document.querySelectorAll('#fchips [data-f]').forEach(x=>x.classList.toggle('on',x===b));renderFeed()});
 $('feedPause').onclick=()=>{feedPaused=!feedPaused;$('feedPause').textContent=feedPaused?'Resume':'Pause';$('feedPause').classList.toggle('on',feedPaused);if(!feedPaused)renderFeed()};
-function renderSpeed(f){if(!f)return;$('spChecks').textContent=f.checks_per_min;$('spStreams').textContent=f.streams+(f.streaming?'':' (polled)');
+function renderSpeed(f){if(!f)return;$('spChecks').textContent=f.checks_per_min;$('spStreams').textContent=(f.streams_live!=null?`${f.streams_live}/${f.streams}`:f.streams)+(f.streaming?'':' (polled)');
   $('spSignals').textContent=f.signals;$('spFires').textContent=f.fires;
   $('spLat').textContent=f.last_fire_ms!=null?f.last_fire_ms+' ms':'—';
   const n=(f.nearest||[])[0];$('spNear').textContent=n?`${n.symbol} ${n.contract} ${(n.ev*100).toFixed(1)}%`:'—';
