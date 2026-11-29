@@ -14,7 +14,8 @@ The 40-agent War Room: one cycle of the "conscious" floor.
               contract, shrunk hard while evidence is thin (k = 100 for digits,
               whose RNG is audited fair; k = 30 for options).
                 PAPER  may explore down to −exploration_band EV at minimum stake
-                LIVE   needs EV_eff ≥ live_min_ev, ≥ live_min_evidence trades and
+                LIVE   needs EV_eff ≥ live_min_ev (on indices the model fits; elsewhere
+                       our own trades must prove it:
                        a one-sided z ≥ 1.645 that the excess wins aren't luck —
                        or a pure payout mispricing on digits (no history needed)
     debate    #40 moderates a floor debate (one LLM call): agents reply to each
@@ -50,6 +51,7 @@ log = get_logger(__name__)
 
 K_DIGITS, K_OPTIONS = 100.0, 30.0
 Z_PROVEN = 1.645
+UNTRUSTED_EVIDENCE = 20      # trades needed where the pricing model doesn't fit
 SHORTLIST = 5
 VETERAN_FRONT = (6, 7, 8)
 DIGIT_TYPES = {"DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER", "DIGITMATCH", "DIGITDIFF"}
@@ -112,7 +114,6 @@ class WarRoom:
         self._quotes: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._scanned_at: Dict[str, float] = {}          # rotation: oldest first
         self.boards: Dict[str, List[Dict[str, Any]]] = {}  # symbol → every priced candidate
-        self.standing_vetoes: Dict[Tuple[str, str], float] = {}   # (symbol, key) → until
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -462,7 +463,7 @@ class WarRoom:
         live = settings.trading_mode is TradingMode.LIVE
         band = max(0.0, settings.exploration_band_pct) / 100.0
         min_ev = settings.live_min_ev_pct / 100.0
-        min_n = max(0, int(settings.live_min_evidence))
+        min_n = UNTRUSTED_EVIDENCE
         payouts = ctx.extra.get("payouts") or {}
         evidence = ctx.extra.get("_wr_evidence") or {}
         rules = (ctx.extra.get("history") or {}).get("rules") or []
@@ -493,7 +494,10 @@ class WarRoom:
             # Volatility indices. On Bull/Bear (drift), Crash/Boom/Jump (jumps),
             # Step and real markets its EV is not trustworthy — edge needs evidence.
             model_ok = c["family"] == "digits" or qm.synthetic_sigma(ctx.focus_symbol or "") is not None
-            proven = mispriced or (n >= min_n and z >= Z_PROVEN and ev_eff >= min_ev)
+            # A tradeable edge: a digit mispricing, a positive EV where the model fits,
+            # or (where it doesn't fit) a positive EV our own trades have confirmed.
+            proven = mispriced or (ev_eff >= min_ev and (
+                model_ok or (n >= min_n and z >= Z_PROVEN)))
             cand = {"key": c["key"], "contract": c["contract"], "params": c["params"],
                     "family": c["family"], "payout_ratio": round(payout, 4),
                     "p_model": round(p_model, 4), "p_eff": round(p_eff, 4),
@@ -504,8 +508,9 @@ class WarRoom:
                     "backers": backers.get(c["contract"], [])}
             why = None
             if live and not proven:
-                why = (f"LIVE needs proven edge: EV_eff {ev_eff:+.2%}, {n}/{min_n} trades, "
-                       f"z={z:.2f}")
+                why = (f"LIVE needs EV ≥ {min_ev:+.2%}: this is {ev_eff:+.2%}"
+                       + ("" if model_ok or ev_eff < min_ev else
+                          f" (model doesn't fit this index — {n}/{min_n} confirming trades)"))
             elif not live and not proven and ev_eff < -band:
                 why = f"EV_eff {ev_eff:+.2%} is outside the {band:.0%} exploration band"
             bonus = 0.0
@@ -782,11 +787,6 @@ class WarRoom:
             if d.vetoes:
                 bus.emit("veto", f"⛔ {self.handle(d.agent_id)} vetoed on {sym}: {d.reasoning[:200]}",
                          symbol=sym, agent=d.agent_id)
-        if final and any(d.vetoes and d.squad == 9 for d in ctx.prior_decisions):
-            # The psychology squad's veto stands for 30 min — the fast lane obeys it too.
-            self.standing_vetoes[(sym, final["key"])] = time.time() + 1800
-            bus.emit("veto", f"📌 Standing veto on {sym} {final['contract']} for 30 min "
-                             "(fast lane will not trade it)", symbol=sym)
         bus.emit("decision", f"{'✅' if result.approved else '❌'} {sym}: {result.headline()}", symbol=sym)
 
     def snapshot(self) -> Dict[str, Any]:

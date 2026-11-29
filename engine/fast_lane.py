@@ -13,13 +13,13 @@ update it re-computes
 
 and the instant it clears the bar it runs the guardrails and fires:
 
-    your contract selection · LIVE needs proven evidence · War Room standing
-    vetoes · daily loss limit · max open positions · one position per
+    your contract selection · pricing model must fit the index (or our trades
+    prove it) · daily loss limit · max open positions · one position per
     market+contract · per-signal cooldown · Kelly stake within your risk caps
 
 Every check is published to the live feed, every order with its latency.
-The 40-agent War Room keeps debating in the background; its vetoes become
-standing orders here — but the fast lane never waits for an AI reply.
+The 40-agent War Room keeps debating in the background; the fast lane never
+waits for an AI reply.
 """
 from __future__ import annotations
 
@@ -213,27 +213,13 @@ class FastLane:
         r = settings.risk
         if not is_allowed(item["contract"]):
             return False, "not in your selected contracts"
-        evidence_ok = (item.get("evidence_n", 0) >= settings.live_min_evidence and
-                       item.get("evidence_z", 0) >= 1.645)
+        evidence_ok = (item.get("evidence_n", 0) >= 20 and item.get("evidence_z", 0) >= 1.645)
         if item.get("model_ok") is False and not evidence_ok:
             return False, ("pricing model doesn't fit this index (drift/jumps) — a positive EV "
                            "here isn't trustworthy until our own trades prove it")
         live = settings.trading_mode is TradingMode.LIVE
-        if live:
-            proven = item.get("mispriced") or (
-                item.get("evidence_n", 0) >= settings.live_min_evidence and
-                item.get("evidence_z", 0) >= 1.645)
-            if item.get("family") == "digits" and item.get("p_model"):
-                proven = proven or item["p_model"] * ratio - 1 >= settings.live_min_ev_pct / 100
-            if not proven:
-                return False, (f"LIVE needs proven edge ({item.get('evidence_n', 0)}/"
-                               f"{settings.live_min_evidence} trades)")
-            if not getattr(lp.deriv, "is_authenticated", False):
-                return False, "LIVE needs a logged-in Deriv account"
-        wr = lp.war_room
-        until = (getattr(wr, "standing_vetoes", {}) or {}).get(k, 0) if wr else 0
-        if until > time.time():
-            return False, "War Room standing veto"
+        if live and not getattr(lp.deriv, "is_authenticated", False):
+            return False, "LIVE needs a logged-in Deriv account"
         if time.time() < self._cooldown.get(k, 0):
             return False, f"cooldown {self._cooldown[k] - time.time():.0f}s"
         if k in self._firing:

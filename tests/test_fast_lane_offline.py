@@ -125,18 +125,17 @@ async def _run():
               bus.since(bus.seq - 3)[-1]["text"][:100])
         object.__setattr__(settings, "allowed_contracts", "")
 
-        loop.war_room = type("WR", (), {"standing_vetoes": {("R_75", "DIGITOVER:4"): time.time() + 600}})()
         await deriv.push("R_75", "DIGITOVER", 2.20)
         await settle()
-        check("War Room standing veto is obeyed", fl.stats["fires"] == 1 and any(
-            "standing veto" in e["text"] for e in bus.since(bus.seq - 3)))
-        loop.war_room = None
+        check("no War Room standing vetoes any more — R_75 DIGITOVER fires", fl.stats["fires"] == 2)
 
         object.__setattr__(settings, "trading_mode", TradingMode.LIVE)
+        deriv.is_authenticated = True
         await deriv.push("R_50", "DIGITODD", 2.02)
         await settle()
-        check("LIVE: an unproven edge is blocked (needs evidence)", fl.stats["fires"] == 1 and any(
-            "LIVE needs" in e["text"] for e in bus.since(bus.seq - 3)))
+        check("LIVE: a positive-EV signal fires without the old 20-trade evidence rule",
+              fl.stats["fires"] == 3, bus.since(bus.seq - 2)[-1]["text"][:120])
+        deriv.is_authenticated = False
         object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
 
         print("\n== model validity ==")
@@ -159,7 +158,7 @@ async def _run():
 
         snap = fl.snapshot()
         check("dashboard speed stats; untrusted-model prices never shown as 'closest to profit'",
-              snap["checks_per_min"] >= 5 and snap["fires"] == 1
+              snap["checks_per_min"] >= 5 and snap["fires"] == 3
               and all(n["symbol"] != "RDBULL" for n in snap["nearest"]),
               json.dumps({k: snap[k] for k in ("checks_per_min", "signals", "fires", "blocked")}))
         await fl.stop()

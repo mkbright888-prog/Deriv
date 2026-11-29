@@ -151,15 +151,9 @@ class RuntimeConfig:
                   getter=_get(S, "exploration_band_pct"), setter=_set(S, "exploration_band_pct"))
         self._add(key="live_min_ev_pct", section="War Room", label="LIVE minimum edge",
                   kind="float", unit="% EV",
-                  help="LIVE trades need an evidence-adjusted expected value of at least this "
-                       "per unit staked.",
+                  help="A signal needs an expected value of at least this per unit staked "
+                       "(paper and live).",
                   getter=_get(S, "live_min_ev_pct"), setter=_set(S, "live_min_ev_pct"))
-        self._add(key="live_min_evidence", section="War Room", label="LIVE minimum evidence",
-                  kind="int", unit="trades", min=0,
-                  help="LIVE trades need at least this many past trades of the same contract on "
-                       "the same symbol (paper or live) proving the edge. A pure payout "
-                       "mispricing on digits needs no history.",
-                  getter=_get(S, "live_min_evidence"), setter=_set(S, "live_min_evidence"))
         self._add(key="war_room_support_pct", section="War Room", label="Room support needed",
                   kind="float", unit="%", min=0, max=100,
                   help="Credibility-weighted support the final proposal needs from the floor. "

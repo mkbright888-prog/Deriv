@@ -300,12 +300,10 @@ class Settings:
 
     # War Room (40-agent floor). Paper mode may explore contracts down to
     # -exploration_band_pct EV at the minimum stake to build a track record;
-    # LIVE trades need an evidence-backed EV of at least live_min_ev_pct over
-    # at least live_min_evidence past trades of that contract.
+    # LIVE trades need an expected value of at least live_min_ev_pct.
     war_room: bool = _env("WAR_ROOM", "on").lower() in ("on", "1", "true", "yes")
     exploration_band_pct: float = _env_float("EXPLORATION_BAND_PCT", 10.0)
     live_min_ev_pct: float = _env_float("LIVE_MIN_EV_PCT", 0.5)
-    live_min_evidence: int = int(_env_float("LIVE_MIN_EVIDENCE", 20))
     war_room_support_pct: float = _env_float("WAR_ROOM_SUPPORT_PCT", 45.0)
     # Every cycle sweeps ALL open markets (no AI); each market with a signal gets
     # its own War Room, up to this many in parallel per cycle.

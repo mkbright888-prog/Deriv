@@ -406,8 +406,8 @@ function renderWar(w){
   if(s.debate&&s.debate.source)add('Debate by',s.debate.source==='llm'?`${s.debate.provider} · ${s.debate.model} · ${s.debate.latency_ms}ms`:s.debate.source);
   $('wrKv').replaceChildren(...kv);
   $('wrPolicy').textContent=po.mode==='live'
-    ?`LIVE policy: evidence-adjusted EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades (or a digit payout mispricing).`
-    :`PAPER policy: may explore down to −${po.exploration_band_pct}% EV at the minimum stake to learn; LIVE will need EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades.`;
+    ?`LIVE policy: trades any contract whose expected value is ≥ ${po.live_min_ev_pct}% (on drift/jump indices only after our own trades confirm it).`
+    :`PAPER policy: trades EV ≥ ${po.live_min_ev_pct}%, and may explore down to −${po.exploration_band_pct}% EV at the minimum stake to learn.`;
   const sw=w.sweep||{};
   if(sw.time){$('swSum').textContent=`${sw.markets_open} open markets scanned at once in ${sw.seconds}s · ${sw.markets_priced} priced · ${sw.quotes} prices (${sw.from_memory||0} remembered ≤3 h) · pace ${sw.quote_rate_per_s??'—'}/s${sw.rate_limited?` · ${sw.rate_limited} still waiting on Deriv's rate limit (next cycle)`:''} · ${when(sw.time)}`;
     const sig=r=>r.skipped?el('span','small',r.skipped):r.signal==='edge'?el('span','badge yes','EDGE'):r.signal==='explore'?el('span','badge no','explore'):el('span','small','no signal');
