@@ -60,7 +60,7 @@ PRICEABLE = DIGIT_TYPES | {"CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUC
                            "EXPIRYMISS", "RANGE", "UPORDOWN", "RUNHIGH", "RUNLOW", "ASIANU",
                            "ASIAND", "RESETCALL", "RESETPUT", "TICKHIGH", "TICKLOW"}
 SWEEP_TIMEOUT_S = 300
-QUOTE_TTL_S = 1800            # synthetic payouts barely move — reuse a price 30 min
+QUOTE_TTL_S = 3 * 3600      # payouts barely move — reuse a price 3 h (Deriv rate-limits quotes)
 UP = {"CALL", "HIGHER", "ONETOUCH", "RUNHIGH", "ASIANU", "RESETCALL", "TICKHIGH",
       "MULTUP", "TURBOSLONG", "VANILLALONGCALL", "DIGITOVER", "DIGITEVEN"}
 DOWN = {"PUT", "LOWER", "NOTOUCH", "RUNLOW", "ASIAND", "RESETPUT", "TICKLOW",
