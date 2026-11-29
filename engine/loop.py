@@ -158,7 +158,8 @@ class TradingLoop:
                  self.state.mode, self.focus_override or "auto-scan")
 
         if self.war_room is not None:
-            self._bg = [asyncio.create_task(self._sweep_forever(), name="sweep")]
+            self._bg = [asyncio.create_task(self._sweep_forever(), name="sweep"),
+                        asyncio.create_task(self._reconcile_open_trades(), name="reconcile")]
             if self.fast_lane is not None:
                 self._bg.append(asyncio.create_task(self.fast_lane.pulse_forever(), name="pulse"))
         try:
@@ -363,6 +364,35 @@ class TradingLoop:
         return pos
 
     # ── all-market sweep → parallel War Rooms ────────────────────────────────
+    async def _reconcile_open_trades(self) -> None:
+        """Live trades opened before a restart: fetch their results from Deriv."""
+        mem = getattr(self.war_room, "memory", None)
+        if mem is None or not getattr(self.deriv, "is_authenticated", False):
+            return
+        from engine.execution import Position
+        try:
+            rows = await mem.query_trades(mode="live", closed_only=False, limit=200)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("reconcile: memory unavailable: %s", exc)
+            return
+        known = set(self.execution.positions)
+        pending = [r for r in rows if r.get("closed_at") is None and r.get("contract_id")
+                   and str(r["contract_id"]) not in known]
+        if not pending:
+            return
+        bus.emit("cycle", f"🔄 Recovering {len(pending)} live trade(s) opened before a restart — "
+                          "fetching their results from Deriv")
+        for r in pending:
+            pos = Position(contract_id=str(r["contract_id"]), symbol=r["symbol"],
+                           contract_type=r["contract_type"], stake=float(r.get("stake") or 0),
+                           buy_price=float(r.get("stake") or 0), entry_time=float(r["opened_at"]),
+                           is_paper=False, overrides=r.get("params") or {},
+                           entry_spot=r.get("entry_spot"), payout=r.get("payout"),
+                           expiry_time=time.time(), transaction_id=r.get("transaction_id"),
+                           account_id=r.get("account_id"), memory_id=int(r["id"]))
+            self.execution.positions[pos.contract_id] = pos
+            asyncio.create_task(self.execution._poll_until_settled(pos))
+
     async def _do_sweep(self, base: MarketContext) -> List[Dict[str, Any]]:
         if self._sweep_lock.locked():
             # A sweep is already running — share its result, don't double the quotes.

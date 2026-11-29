@@ -370,6 +370,7 @@ class ExecutionManager:
                 pos.profit = _num(poc.get("profit")) or pos.profit
 
                 if poc.get("is_sold"):
+                    pos.exit_spot = _num(poc.get("exit_tick") or poc.get("sell_spot")) or pos.exit_spot
                     await self._settle(pos, _num(poc.get("profit")) or 0.0,
                                        reason="settled")
                     break
@@ -389,7 +390,32 @@ class ExecutionManager:
             log.error("Monitor for %s crashed: %s", pos.contract_id, exc)
         finally:
             if sub is not None:
-                await sub.unsubscribe()
+                try:
+                    await sub.unsubscribe()
+                except Exception:  # noqa: BLE001
+                    pass
+        if pos.status != "closed":
+            await self._poll_until_settled(pos)
+
+    async def _poll_until_settled(self, pos: Position) -> None:
+        """Backup when the live status stream fails: ask Deriv every few seconds."""
+        deadline = (pos.expiry_time or time.time()) + 6 * 3600
+        delay = 2.0
+        while pos.status != "closed" and time.time() < deadline:
+            try:
+                poc = await self.deriv.open_contract(pos.contract_id)
+                if poc:
+                    pos.profit = _num(poc.get("profit")) or pos.profit
+                    if poc.get("is_sold"):
+                        pos.exit_spot = _num(poc.get("exit_tick") or poc.get("sell_spot")) or pos.exit_spot
+                        await self._settle(pos, _num(poc.get("profit")) or 0.0, reason="settled")
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("status poll for %s failed: %s", pos.contract_id, exc)
+            await asyncio.sleep(delay)
+            delay = min(30.0, delay * 1.5)
 
     async def _settle(self, pos: Position, profit: float, reason: str) -> None:
         if pos.status == "closed":

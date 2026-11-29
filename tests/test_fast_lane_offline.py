@@ -213,7 +213,43 @@ async def _run():
         object.__setattr__(settings, "allowed_contracts", saved[1])
         object.__setattr__(settings, "exploration_per_hour", saved[2])
     await _exploration()
+    await _settlement()
     print("\n✅ FAST LANE TEST PASSED")
+
+
+async def _settlement():
+    print("\n== live trade results always come back ==")
+    from core.deriv_client import _cid
+    from engine.execution import ExecutionManager, Position
+    check("contract ids sent to Deriv as integers (fixes 'Input validation failed')",
+          _cid("22183598259") == 22183598259 and isinstance(_cid("22183598259"), int))
+
+    class D:
+        calls = 0
+
+        async def subscribe_open_contract(self, cid):
+            raise RuntimeError("Input validation failed: contract_id")
+
+        async def open_contract(self, cid):
+            D.calls += 1
+            if D.calls < 2:
+                return {"is_sold": 0, "profit": 0.02}
+            return {"is_sold": 1, "profit": 0.02, "exit_tick": 1234.56}
+
+    em = ExecutionManager(D(), sniper=None)
+    closed = []
+
+    async def on_close(p):
+        closed.append(p)
+    em.on_close = on_close
+    pos = Position(contract_id="22183598259", symbol="JD10", contract_type="DIGITDIFF", stake=0.35,
+                   buy_price=0.35, entry_time=time.time(), expiry_time=time.time())
+    em.positions[pos.contract_id] = pos
+    await asyncio.wait_for(em._monitor(pos), 15)
+    check("status stream fails → backup polling still settles the trade",
+          pos.status == "closed" and closed and pos.profit == 0.02 and pos.exit_spot == 1234.56,
+          f"status {pos.status}, profit {pos.profit}, {D.calls} polls")
+    check("…and it moves to 'Bot trades'", em.closed and em.closed[0] is pos)
 
 
 async def _exploration():

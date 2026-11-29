@@ -63,6 +63,14 @@ log = get_logger(__name__)
 # ══════════════════════════════════════════════════════════════════════════════
 #  Errors
 # ══════════════════════════════════════════════════════════════════════════════
+def _cid(contract_id: Any) -> Any:
+    """Deriv's schema wants contract ids as integers ('Input validation failed: contract_id')."""
+    try:
+        return int(str(contract_id))
+    except (TypeError, ValueError):
+        return contract_id
+
+
 import itertools as _it
 _PAPER_IDS = _it.count(1)          # unique paper ids even for same-millisecond orders
 
@@ -829,8 +837,13 @@ class DerivClient:
         """
         payload: Dict[str, Any] = {"proposal_open_contract": 1}
         if contract_id is not None:
-            payload["contract_id"] = contract_id
+            payload["contract_id"] = _cid(contract_id)
         return await self._subscribe(payload)
+
+    async def open_contract(self, contract_id: Any) -> Dict[str, Any]:
+        """One-shot status of a contract (is_sold, profit, exit spot…)."""
+        resp = await self.send({"proposal_open_contract": 1, "contract_id": _cid(contract_id)})
+        return resp.get("proposal_open_contract", {}) or {}
 
     async def sell(self, contract_id: str, price: float = 0.0) -> Dict[str, Any]:
         """
@@ -841,7 +854,7 @@ class DerivClient:
         if settings.trading_mode is TradingMode.PAPER:
             log.warning("[PAPER] Intercepted sell(contract=%s) — not sent.", contract_id)
             return {"sell": {"paper": True, "contract_id": contract_id, "sold_for": price}}
-        resp = await self.send({"sell": contract_id, "price": price})
+        resp = await self.send({"sell": _cid(contract_id), "price": price})
         return resp.get("sell", {})
 
     async def forget(self, subscription_id: str) -> Dict[str, Any]:
