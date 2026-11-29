@@ -715,6 +715,23 @@ class DerivClient:
         resp = await self.send(payload)
         return resp.get("proposal", {})
 
+    # Self-pacing for price quotes (Deriv rate-limits `proposal`): additive
+    # increase on success, halve on a RateLimit error.
+    QUOTE_RATE_MIN, QUOTE_RATE_MAX = 0.3, 8.0
+    _quote_rate: float = 2.0
+    _quote_next: float = 0.0
+
+    async def _quote_slot(self) -> None:
+        now = time.monotonic()
+        start = max(now, self._quote_next)
+        self._quote_next = start + 1.0 / self._quote_rate
+        if start > now:
+            await asyncio.sleep(start - now)
+
+    @property
+    def quote_rate(self) -> float:
+        return round(self._quote_rate, 2)
+
     async def quote_many(self, symbol: str, candidates: List[Dict[str, Any]],
                          stake: float = 1.0, concurrency: int = 6) -> List[Dict[str, Any]]:
         """
@@ -733,10 +750,23 @@ class DerivClient:
             except ContractError as exc:
                 return {**row, "ok": False, "error": str(exc)}
             async with sem:
-                try:
-                    prop = await self.proposal(payload)
-                except Exception as exc:  # noqa: BLE001
-                    return {**row, "ok": False, "error": str(exc)[:160]}
+                prop = None
+                for attempt in range(3):
+                    await self._quote_slot()
+                    try:
+                        prop = await self.proposal(payload)
+                        self._quote_rate = min(self.QUOTE_RATE_MAX, self._quote_rate + 0.05)
+                        break
+                    except DerivError as exc:
+                        if exc.code == "RateLimit" and attempt < 2:
+                            # Deriv says slow down: halve our pace, wait, retry.
+                            self._quote_rate = max(self.QUOTE_RATE_MIN, self._quote_rate / 2)
+                            await asyncio.sleep(4.0 * (attempt + 1))
+                            continue
+                        return {**row, "ok": False, "error": str(exc)[:160],
+                                "rate_limited": exc.code == "RateLimit"}
+                    except Exception as exc:  # noqa: BLE001
+                        return {**row, "ok": False, "error": str(exc)[:160]}
             ask = float(prop.get("ask_price") or stake)
             payout = float(prop.get("payout") or 0)
             return {**row, "ok": bool(payout), "ask_price": ask, "payout": payout,

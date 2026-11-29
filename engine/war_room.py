@@ -59,7 +59,8 @@ SWEEP_SYMBOLS_AT_ONCE = 6
 PRICEABLE = DIGIT_TYPES | {"CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "EXPIRYRANGE",
                            "EXPIRYMISS", "RANGE", "UPORDOWN", "RUNHIGH", "RUNLOW", "ASIANU",
                            "ASIAND", "RESETCALL", "RESETPUT", "TICKHIGH", "TICKLOW"}
-SWEEP_TIMEOUT_S = 170
+SWEEP_TIMEOUT_S = 300
+QUOTE_TTL_S = 1800            # synthetic payouts barely move — reuse a price 30 min
 UP = {"CALL", "HIGHER", "ONETOUCH", "RUNHIGH", "ASIANU", "RESETCALL", "TICKHIGH",
       "MULTUP", "TURBOSLONG", "VANILLALONGCALL", "DIGITOVER", "DIGITEVEN"}
 DOWN = {"PUT", "LOWER", "NOTOUCH", "RUNLOW", "ASIAND", "RESETPUT", "TICKLOW",
@@ -107,6 +108,8 @@ class WarRoom:
         self._cf_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._probe_sem = asyncio.Semaphore(16)          # proposals in flight, all markets
         self._cpu_sem = asyncio.Semaphore(1)             # maths one market at a time (RAM)
+        self._quotes: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        self._scanned_at: Dict[str, float] = {}          # rotation: oldest first
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -295,6 +298,7 @@ class WarRoom:
         t0 = time.time()
         syms = [s for s in base.active_symbols if s.get("exchange_is_open") == 1
                 and (not only or s.get("symbol") in only)]
+        syms.sort(key=lambda s: self._scanned_at.get(s.get("symbol"), 0.0))   # stalest first
         trades: List[Dict[str, Any]] = []
         rules: List[Dict[str, Any]] = []
         if self.memory is not None:
@@ -324,6 +328,9 @@ class WarRoom:
             "time": time.time(), "seconds": round(time.time() - t0, 1),
             "markets_open": len(syms), "markets_priced": sum(1 for r in scanned if r["priced"]),
             "quotes": sum(r.get("priced", 0) for r in scanned),
+            "from_memory": sum(r.get("cached", 0) for r in scanned),
+            "quote_rate_per_s": getattr(self.deriv, "quote_rate", None),
+            "rate_limited": sum(r.get("rate_limited", 0) for r in scanned),
             "rows": sorted(({k: v for k, v in r.items() if k not in ("payouts", "candidates", "shortlist")}
                             for r in rows), key=lambda r: (not r.get("signal"),
                                                            -((r.get("best") or {}).get("ev_eff") or -9))),
@@ -369,21 +376,34 @@ class WarRoom:
         async with self._cpu_sem:
             cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
         payouts: Dict[str, Any] = {}
-        if cands:
+        now = time.time()
+        for c in cands:                                  # remembered prices
+            hit = self._quotes.get((sym, c["key"]))
+            if hit and now - hit[0] < QUOTE_TTL_S:
+                payouts[c["key"]] = hit[1]
+        stale = [c for c in cands if c["key"] not in payouts]
+        info["cached"] = len(payouts)
+        if stale:
             async with self._probe_sem:
                 try:
                     rows = await self.deriv.quote_many(
-                        sym, [{"contract_type": c["contract"], "params": c["params"]} for c in cands],
+                        sym, [{"contract_type": c["contract"], "params": c["params"]} for c in stale],
                         stake=1.0, concurrency=4)
-                    payouts = {c["key"]: r for c, r in zip(cands, rows)
-                               if r.get("ok") and r.get("payout_ratio")}
-                    errs = [str(r.get("error")) for r in rows if not r.get("ok") and r.get("error")]
+                    for c, r in zip(stale, rows):
+                        if r.get("ok") and r.get("payout_ratio"):
+                            payouts[c["key"]] = r
+                            self._quotes[(sym, c["key"])] = (time.time(), r)
+                    errs = [str(r.get("error")) for r in rows if not r.get("ok") and r.get("error")
+                            and not r.get("rate_limited")]
+                    info["rate_limited"] = sum(1 for r in rows if r.get("rate_limited"))
                     if errs:
                         from collections import Counter
                         info["probe_errors"] = [f"{n}× {e[:110]}" for e, n in
                                                 Counter(errs).most_common(3)]
                 except Exception as exc:  # noqa: BLE001
                     return {**info, "skipped": f"pricing failed: {str(exc)[:90]}"}
+        if not info.get("rate_limited"):
+            self._scanned_at[sym] = time.time()
         ctx.extra.update({"payouts": payouts, "_wr_candidates": cands,
                           "_wr_evidence": _evidence([t for t in trades if t.get("symbol") == sym]),
                           "history": {"rules": [r for r in rules if r.get("symbol") in (None, sym)]}})

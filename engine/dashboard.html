@@ -370,7 +370,7 @@ function renderWar(w){
     ?`LIVE policy: evidence-adjusted EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades (or a digit payout mispricing).`
     :`PAPER policy: may explore down to −${po.exploration_band_pct}% EV at the minimum stake to learn; LIVE will need EV ≥ ${po.live_min_ev_pct}% over ≥ ${po.live_min_evidence} trades.`;
   const sw=w.sweep||{};
-  if(sw.time){$('swSum').textContent=`${sw.markets_open} open markets scanned at once in ${sw.seconds}s · ${sw.markets_priced} priced · ${sw.quotes} live prices · ${when(sw.time)}`;
+  if(sw.time){$('swSum').textContent=`${sw.markets_open} open markets scanned at once in ${sw.seconds}s · ${sw.markets_priced} priced · ${sw.quotes} prices (${sw.from_memory||0} remembered ≤30 min) · pace ${sw.quote_rate_per_s??'—'}/s${sw.rate_limited?` · ${sw.rate_limited} still waiting on Deriv's rate limit (next cycle)`:''} · ${when(sw.time)}`;
     const sig=r=>r.skipped?el('span','small',r.skipped):r.signal==='edge'?el('span','badge yes','EDGE'):r.signal==='explore'?el('span','badge no','explore'):el('span','small','no signal');
     $('swTable').replaceChildren(table((sw.rows||[]).slice(0,60),[{h:'Market',f:r=>r.symbol},{h:'Signal',f:sig},
       {h:'Best contract',f:r=>r.best?`${r.best.contract} ${r.best.params.barrier!=null?r.best.params.barrier:''} ${r.best.params.duration||''}${r.best.params.duration_unit||''}`:'—'},
