@@ -448,6 +448,7 @@ def synthetic_sigma(symbol: str) -> Optional[float]:
 # Measured tick intervals (seconds) per symbol, set by the market sweep from
 # real tick timestamps — real-market symbols don't tick on a fixed clock.
 TICK_SECONDS: Dict[str, float] = {}
+MAX_MC_TICKS = 200          # beyond this, barrier odds use the analytic correction
 
 
 def seconds_per_tick(symbol: str) -> float:
@@ -594,6 +595,21 @@ def discrete_barrier_probabilities(S: float, sigma: float, n_ticks: int, symbol:
     """
     n_ticks = max(1, int(n_ticks))
     dt = seconds_per_tick(symbol) / SECONDS_PER_YEAR
+    if n_ticks > MAX_MC_TICKS:
+        # Many ticks: the Broadie–Glasserman continuity correction (shift the
+        # barrier outward by 0.5826·σ·√Δt) is accurate and needs no memory —
+        # a 3000-path × 3600-tick simulation would need ~300 MB.
+        T = n_ticks * dt
+        shift = math.exp(0.5826 * sigma * math.sqrt(dt))
+        up_eff = upper * shift if upper is not None else None
+        lo_eff = lower / shift if lower is not None else None
+        tu = touch_probability(S, up_eff, sigma, T) if up_eff is not None else 0.0
+        tl = touch_probability(S, lo_eff, sigma, T) if lo_eff is not None else 0.0
+        stay = (range_stay_probability(S, lo_eff, up_eff, sigma, T)
+                if up_eff is not None and lo_eff is not None else 1.0 - tu - tl)
+        stay = min(1.0, max(0.0, stay))
+        return {"touch_upper": tu, "touch_lower": tl, "touch_any": 1.0 - stay,
+                "stay_inside": stay, "n_ticks": n_ticks, "n_paths": 0, "method": "bg-corrected"}
     P = simulate_paths(S, sigma, n_ticks, dt, n_paths, seed=seed)[:, 1:]
     up = (P >= upper).any(axis=1) if upper is not None else np.zeros(len(P), bool)
     dn = (P <= lower).any(axis=1) if lower is not None else np.zeros(len(P), bool)

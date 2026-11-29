@@ -106,6 +106,7 @@ class WarRoom:
         self.sweep_state: Dict[str, Any] = {}
         self._cf_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._probe_sem = asyncio.Semaphore(16)          # proposals in flight, all markets
+        self._cpu_sem = asyncio.Semaphore(1)             # maths one market at a time (RAM)
         self._numbers = self._agent_numbers()
 
     # ── roster helpers ───────────────────────────────────────────────────────
@@ -365,7 +366,8 @@ class WarRoom:
             if gaps:
                 qm.TICK_SECONDS[sym] = min(60.0, max(0.5, gaps[len(gaps) // 2]))
         ctx.ticks[sym] = prices
-        cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
+        async with self._cpu_sem:
+            cands = await asyncio.to_thread(self.candidate_rows, ctx, True)
         payouts: Dict[str, Any] = {}
         if cands:
             async with self._probe_sem:
@@ -380,9 +382,10 @@ class WarRoom:
         ctx.extra.update({"payouts": payouts, "_wr_candidates": cands,
                           "_wr_evidence": _evidence([t for t in trades if t.get("symbol") == sym]),
                           "history": {"rules": [r for r in rules if r.get("symbol") in (None, sym)]}})
-        if any(r.get("condition") for r in ctx.extra["history"]["rules"]):
-            ctx.extra["entry_indicators"] = await asyncio.to_thread(self.entry_indicators, ctx)
-        short, rejected = await asyncio.to_thread(self.shortlist, ctx)
+        async with self._cpu_sem:
+            if any(r.get("condition") for r in ctx.extra["history"]["rules"]):
+                ctx.extra["entry_indicators"] = await asyncio.to_thread(self.entry_indicators, ctx)
+            short, rejected = await asyncio.to_thread(self.shortlist, ctx)
         min_ev = settings.live_min_ev_pct / 100.0
         edge = [c for c in short if c["proven"] or c["ev_eff"] >= min_ev]
         best = short[0] if short else (rejected[0] if rejected else None)
