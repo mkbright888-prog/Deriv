@@ -66,6 +66,7 @@ class FastLane:
         self._tasks: Dict[Tuple[str, str], asyncio.Task] = {}
         self._cooldown: Dict[Tuple[str, str], float] = {}
         self._firing: set = set()
+        self._gate_said: Dict[Tuple[str, str], Tuple[str, float, int]] = {}   # de-spam
         self.stream_ok = True                 # False → poll instead of subscribing
         self.stats = {"checks": 0, "updates": 0, "signals": 0, "fires": 0, "blocked": 0,
                       "last_fire_ms": None, "avg_fire_ms": None, "started": time.time(),
@@ -88,7 +89,7 @@ class FastLane:
                 self._drop(k)
         for k, c in want.items():
             if k in self.watch:
-                self.watch[k].update({x: c[x] for x in ("p_eff", "p_model", "ev_eff", "proven",
+                self.watch[k].update({x: c.get(x) for x in ("p_eff", "p_model", "ev_eff", "proven", "model_ok",
                                                          "mispriced", "evidence_n", "evidence_z",
                                                          "params", "payout_ratio")})
             else:
@@ -195,8 +196,14 @@ class FastLane:
         ok, why = self._gates(k, item, ratio, ev)
         if not ok:
             self.stats["blocked"] += 1
-            bus.emit("gate", f"🛡 {k[0]} {item['contract']} {ratio:.3f}x EV {ev:+.2%} — blocked: {why}",
-                     symbol=k[0])
+            last = self._gate_said.get(k)
+            if not last or last[0] != why or time.time() - last[1] > 60:
+                n = last[2] if last and last[0] == why else 0
+                bus.emit("gate", f"🛡 {k[0]} {item['contract']} {ratio:.3f}x EV {ev:+.2%} — blocked: {why}"
+                                 + (f" (×{n + 1} in the last minute)" if n else ""), symbol=k[0])
+                self._gate_said[k] = (why, time.time(), 0)
+            else:
+                self._gate_said[k] = (why, last[1], last[2] + 1)
             return
         await self._fire(k, item, ratio, ev, t0)
 
@@ -206,6 +213,11 @@ class FastLane:
         r = settings.risk
         if not is_allowed(item["contract"]):
             return False, "not in your selected contracts"
+        evidence_ok = (item.get("evidence_n", 0) >= settings.live_min_evidence and
+                       item.get("evidence_z", 0) >= 1.645)
+        if item.get("model_ok") is False and not evidence_ok:
+            return False, ("pricing model doesn't fit this index (drift/jumps) — a positive EV "
+                           "here isn't trustworthy until our own trades prove it")
         live = settings.trading_mode is TradingMode.LIVE
         if live:
             proven = item.get("mispriced") or (

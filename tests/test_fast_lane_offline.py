@@ -139,6 +139,24 @@ async def _run():
             "LIVE needs" in e["text"] for e in bus.since(bus.seq - 3)))
         object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
 
+        print("\n== model validity ==")
+        fl.update_watchlist({"RDBULL": [cand("NOTOUCH", "NOTOUCH:5t", 0.768, 0.011, family="options",
+                                                 model_ok=False,
+                                                 params={"duration": 5, "duration_unit": "t", "barrier": "+1.0"})],
+                             **{s: [dict(v, symbol=None) for v in []] for s in []}})
+        await settle()
+        f0 = fl.stats["fires"]
+        await deriv.push("RDBULL", "NOTOUCH", 1.47)
+        await settle()
+        check("RDBULL (drift index) +1.1% 'edge' is NOT traded — model doesn't fit, no evidence",
+              fl.stats["fires"] == f0 and any("doesn't fit" in e["text"] for e in bus.since(bus.seq - 3)))
+        n_before = bus.counts.get("gate", 0)
+        for _ in range(5):
+            await deriv.push("RDBULL", "NOTOUCH", 1.47)
+        await settle()
+        check("repeated identical blocks are not spammed to the feed",
+              bus.counts.get("gate", 0) == n_before, f"{bus.counts.get('gate', 0) - n_before} new gate lines")
+
         snap = fl.snapshot()
         check("dashboard speed stats", snap["checks_per_min"] >= 5 and snap["fires"] == 1
               and snap["nearest"], json.dumps({k: snap[k] for k in ("checks_per_min", "signals", "fires", "blocked")}))

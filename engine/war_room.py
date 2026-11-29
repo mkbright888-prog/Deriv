@@ -426,7 +426,7 @@ class WarRoom:
         if board:
             self.boards[sym] = board
         min_ev = settings.live_min_ev_pct / 100.0
-        edge = [c for c in short if c["proven"] or c["ev_eff"] >= min_ev]
+        edge = [c for c in short if c["proven"] or (c.get("model_ok") and c["ev_eff"] >= min_ev)]
         best = short[0] if short else (rejected[0] if rejected else None)
         top = max(board, key=lambda c: c["ev_eff"]) if board else None
         bus.emit("market", (f"🔎 {sym}: {len(payouts)}/{len(cands)} priced"
@@ -489,13 +489,17 @@ class WarRoom:
             ev_eff = p_eff * payout - 1.0
             z = excess / math.sqrt(var) if var > 0 else 0.0
             mispriced = c["family"] == "digits" and r["p_uniform"] * payout - 1.0 >= min_ev
+            # The options model (fixed volatility, no drift) is only right for the
+            # Volatility indices. On Bull/Bear (drift), Crash/Boom/Jump (jumps),
+            # Step and real markets its EV is not trustworthy — edge needs evidence.
+            model_ok = c["family"] == "digits" or qm.synthetic_sigma(ctx.focus_symbol or "") is not None
             proven = mispriced or (n >= min_n and z >= Z_PROVEN and ev_eff >= min_ev)
             cand = {"key": c["key"], "contract": c["contract"], "params": c["params"],
                     "family": c["family"], "payout_ratio": round(payout, 4),
                     "p_model": round(p_model, 4), "p_eff": round(p_eff, 4),
                     "ev_model": round(ev_model, 4), "ev_eff": round(ev_eff, 4),
                     "evidence_n": n, "evidence_z": round(z, 2), "proven": proven,
-                    "mispriced": mispriced, "exploration": not proven,
+                    "mispriced": mispriced, "model_ok": model_ok, "exploration": not proven,
                     "required_ev": round(min_ev if live or proven else -band, 4),
                     "backers": backers.get(c["contract"], [])}
             why = None
