@@ -99,7 +99,8 @@ class FastLane:
                 self.watch[k] = dict(c)
                 self._tasks[k] = asyncio.create_task(self._watch(k), name=f"fast-{k[0]}-{k[1]}")
         if want:
-            best = pool[0]
+            trusted = [c for c in pool[:WATCH_MAX] if c.get("model_ok") is not False]
+            best = trusted[0] if trusted else pool[0]
             bus.emit("sweep", f"⚡ Fast lane now streaming {len(want)} live prices across "
                               f"{len({k[0] for k in want})} markets — closest to profit: "
                               f"{best['symbol']} {best['contract']} EV {best['ev_eff']:+.2%}")

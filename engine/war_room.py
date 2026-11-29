@@ -464,17 +464,22 @@ class WarRoom:
         min_ev = settings.live_min_ev_pct / 100.0
         edge = [c for c in short if c["proven"] or (c.get("model_ok") and c["ev_eff"] >= min_ev)]
         best = short[0] if short else (rejected[0] if rejected else None)
-        top = max(board, key=lambda c: c["ev_eff"]) if board else None
+        trusted = [c for c in board if c.get("model_ok") is not False]
+        top = max(trusted or board, key=lambda c: c["ev_eff"]) if board else None
         new_q = len(payouts) - info.get("cached", 0)
         bus.emit("market", (f"🔎 {sym}: {len(cands):,} setups in the matrix · {len(payouts)} priced"
                             + (f" (+{new_q} new)" if new_q > 0 else "")
                             + (f" ({info.get('cached', 0)} remembered)" if info.get("cached") else "")
                             + (f" · best {top['contract']} {top['payout_ratio']}x × p {top['p_eff']} → "
-                               f"EV {top['ev_eff']:+.2%}" if top else " · nothing priceable")
+                               f"EV {top['ev_eff']:+.2%}" + ("" if trusted else
+                                                              " (maths doesn't fit this index — not trusted)")
+                               if top else " · nothing priceable")
                             + (" · 🎯 EDGE" if edge else " · explore-only" if short else " · no signal")),
                  symbol=sym)
         return {**info, "probed": len(cands), "priced": len(payouts), "shortlist": short,
                 "grid": grid_mode,
+                "best_trusted": ({k: top[k] for k in ("contract", "params", "payout_ratio", "ev_eff")}
+                                 if top and trusted else None),
                 "payouts": payouts, "candidates": cands,
                 "signal": "edge" if edge else ("explore" if short else None),
                 "best": {k: best[k] for k in ("contract", "params", "payout_ratio", "p_eff", "ev_eff",
@@ -495,8 +500,8 @@ class WarRoom:
             return explore[:1]
         # Nothing tradeable: the room still convenes on the market closest to
         # profit — to reason about it and steer the matrix search.
-        review = [r for r in rows if r.get("best")]
-        review.sort(key=lambda r: r["best"]["ev_eff"], reverse=True)
+        review = [r for r in rows if r.get("best_trusted")]
+        review.sort(key=lambda r: r["best_trusted"]["ev_eff"], reverse=True)
         return review[:1]
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -634,7 +639,9 @@ class WarRoom:
             f"Roster: {json.dumps(roster)}\n\n"
             f"Shortlist (already passed the trading policy; ev = expected profit per 1 staked; "
             f"p_eff = model probability adjusted by our real results):\n"
-            f"{json.dumps([{k: c[k] for k in ('id', 'contract', 'params', 'payout_ratio', 'p_model', 'p_eff', 'ev_model', 'ev_eff', 'evidence_n', 'exploration', 'backers')} for c in shortlist], default=str)}\n\n"
+            f"{json.dumps([{**{k: c.get(k) for k in ('id', 'contract', 'params', 'payout_ratio', 'p_model', 'p_eff', 'ev_model', 'ev_eff', 'evidence_n', 'exploration', 'backers')}, 'model_trustworthy': c.get('model_ok') is not False} for c in shortlist], default=str)}\n"
+            "(model_trustworthy=false: the pricing model doesn't fit this index — drift or jumps — "
+            "so its EV is NOT real until our own trades confirm it.)\n\n"
             f"Floor votes so far: {json.dumps(votes, default=str)}\n\n"
             f"Macro: {json.dumps((ctx.extra.get('intel') or {}).get('macro_risk'), default=str)}\n"
             f"Lessons: {json.dumps([r.get('rule_text') for r in (ctx.extra.get('history') or {}).get('rules', [])[:6]])}\n\n"
@@ -822,7 +829,8 @@ class WarRoom:
         sym = ctx.focus_symbol
         review = not short
         if review:
-            board = sorted(ctx.extra.get("_wr_board") or [], key=lambda c: c["ev_eff"], reverse=True)[:5]
+            board = sorted(ctx.extra.get("_wr_board") or [],
+                           key=lambda c: (c.get("model_ok") is not False, c["ev_eff"]), reverse=True)[:5]
             for i, c in enumerate(board, start=1):
                 c["id"] = f"R{i}"
             short_for_debate = board

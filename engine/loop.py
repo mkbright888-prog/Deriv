@@ -98,6 +98,7 @@ class TradingLoop:
         self.fast_lane = None                      # engine.fast_lane.FastLane
         self._last_sweep: Optional[tuple] = None   # (time, rows)
         self._bg: List[asyncio.Task] = []
+        self._sweep_lock = asyncio.Lock()
         self._focus_cache: Optional[tuple] = None  # (symbol, chosen_at)
         self.autopilot_status: Dict[str, Any] = {}
         self._cli_focus = focus_override           # --symbol beats the panel setting
@@ -363,9 +364,14 @@ class TradingLoop:
 
     # ── all-market sweep → parallel War Rooms ────────────────────────────────
     async def _do_sweep(self, base: MarketContext) -> List[Dict[str, Any]]:
+        if self._sweep_lock.locked():
+            # A sweep is already running — share its result, don't double the quotes.
+            async with self._sweep_lock:
+                return self._last_sweep[1] if self._last_sweep else []
         only = [self._cli_focus] if self._cli_focus else None
-        rows = await self.war_room.sweep(base, only=only)
-        self._last_sweep = (time.time(), rows)
+        async with self._sweep_lock:
+            rows = await self.war_room.sweep(base, only=only)
+            self._last_sweep = (time.time(), rows)
         if self.fast_lane is not None:
             self.fast_lane.update_watchlist(self.war_room.boards)
         return rows
