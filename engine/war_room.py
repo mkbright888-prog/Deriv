@@ -377,6 +377,11 @@ class WarRoom:
                         stake=1.0, concurrency=4)
                     payouts = {c["key"]: r for c, r in zip(cands, rows)
                                if r.get("ok") and r.get("payout_ratio")}
+                    errs = [str(r.get("error")) for r in rows if not r.get("ok") and r.get("error")]
+                    if errs:
+                        from collections import Counter
+                        info["probe_errors"] = [f"{n}× {e[:110]}" for e, n in
+                                                Counter(errs).most_common(3)]
                 except Exception as exc:  # noqa: BLE001
                     return {**info, "skipped": f"pricing failed: {str(exc)[:90]}"}
         ctx.extra.update({"payouts": payouts, "_wr_candidates": cands,
