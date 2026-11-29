@@ -142,12 +142,16 @@ class FastLane:
                             refused = frame["error"]
                             break
                         got_price = True
+                        if k in self.watch:
+                            self.watch[k]["stream_open"] = True
                         await self._on_price(k, frame.get("proposal") or {})
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     refused = {"code": "error", "message": str(exc)[:120]}
                 finally:
+                    if k in self.watch:
+                        self.watch[k]["stream_open"] = False
                     if sub is not None:
                         try:
                             await sub.unsubscribe()
@@ -343,7 +347,9 @@ class FastLane:
         near = sorted((v for v in self.watch.values() if v.get("live_ev") is not None
                        and v.get("model_ok") is not False),
                       key=lambda v: v["live_ev"], reverse=True)
-        live = sum(1 for v in self.watch.values() if v.get("live_at") and now - v["live_at"] < 120)
+        # Open = Deriv is streaming it. A fixed-payout contract (most digits) sends
+        # a new price only when the payout changes, so a quiet stream is normal.
+        live = sum(1 for v in self.watch.values() if v.get("stream_open"))
         return {"streams": len(self.watch), "streams_live": live, "refusals": self._refusals,
                 "streaming": self.stream_ok,
                 "checks_per_min": len(win), "updates": self.stats["updates"],
