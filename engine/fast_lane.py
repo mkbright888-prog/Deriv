@@ -324,7 +324,7 @@ class FastLane:
             near = snap["nearest"][:3]
             if near:
                 bus.emit("pulse", f"⚡ {snap['streams']} live prices · {snap['checks_per_min']} checks/min · "
-                                  "nearest: " + " | ".join(
+                                  "nearest (trusted maths): " + " | ".join(
                                       f"{n['symbol']} {n['contract']} {n['ratio']}x EV {n['ev']:+.2%}"
                                       for n in near))
 
@@ -332,7 +332,8 @@ class FastLane:
         now = time.time()
         win = [t for t in self.stats["checks_window"] if now - t < 60]
         self.stats["checks_window"] = win
-        near = sorted((v for v in self.watch.values() if v.get("live_ev") is not None),
+        near = sorted((v for v in self.watch.values() if v.get("live_ev") is not None
+                       and v.get("model_ok") is not False),
                       key=lambda v: v["live_ev"], reverse=True)
         return {"streams": len(self.watch), "streaming": self.stream_ok,
                 "checks_per_min": len(win), "updates": self.stats["updates"],

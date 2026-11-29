@@ -329,6 +329,8 @@ class ExecutionManager:
 
         is_paper = bool(receipt.get("paper"))
         contract_id = str(receipt.get("contract_id", f"unknown-{int(time.time()*1000)}"))
+        if contract_id in self.positions:          # never let one order overwrite another
+            contract_id = f"{contract_id}-{len(self.positions) + len(self.closed)}"
         now = time.time()
         pos = Position(
             contract_id=contract_id, symbol=symbol, contract_type=contract_type,

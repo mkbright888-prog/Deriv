@@ -63,6 +63,10 @@ log = get_logger(__name__)
 # ══════════════════════════════════════════════════════════════════════════════
 #  Errors
 # ══════════════════════════════════════════════════════════════════════════════
+import itertools as _it
+_PAPER_IDS = _it.count(1)          # unique paper ids even for same-millisecond orders
+
+
 class DerivError(RuntimeError):
     """A Deriv API `error` object came back for one of our requests."""
 
@@ -795,7 +799,7 @@ class DerivClient:
                     "paper": True,
                     "buy_price": price,
                     "proposal_id": proposal_id,
-                    "contract_id": f"paper-{int(time.time()*1000)}",
+                    "contract_id": f"paper-{int(time.time()*1000)}-{next(_PAPER_IDS)}",
                     "longcode": "PAPER TRADE — no real order placed",
                     "purchase_time": int(time.time()),
                 }

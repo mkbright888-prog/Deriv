@@ -158,8 +158,10 @@ async def _run():
               bus.counts.get("gate", 0) == n_before, f"{bus.counts.get('gate', 0) - n_before} new gate lines")
 
         snap = fl.snapshot()
-        check("dashboard speed stats", snap["checks_per_min"] >= 5 and snap["fires"] == 1
-              and snap["nearest"], json.dumps({k: snap[k] for k in ("checks_per_min", "signals", "fires", "blocked")}))
+        check("dashboard speed stats; untrusted-model prices never shown as 'closest to profit'",
+              snap["checks_per_min"] >= 5 and snap["fires"] == 1
+              and all(n["symbol"] != "RDBULL" for n in snap["nearest"]),
+              json.dumps({k: snap[k] for k in ("checks_per_min", "signals", "fires", "blocked")}))
         await fl.stop()
 
         print("\n== live stream endpoint (SSE) ==")

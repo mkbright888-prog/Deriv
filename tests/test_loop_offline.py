@@ -115,7 +115,7 @@ class FakeDerivClient:
     async def buy(self, proposal_id, price, *, subscribe_contract=False):
         # Mirror paper-mode behaviour.
         return {"paper": True, "buy_price": price, "proposal_id": proposal_id,
-                "contract_id": f"paper-{int(time.time()*1000)}",
+                "contract_id": f"paper-{int(time.time()*1000)}-{id(object())}",
                 "longcode": "PAPER", "purchase_time": int(time.time())}
 
     async def subscribe_open_contract(self, contract_id=None):
