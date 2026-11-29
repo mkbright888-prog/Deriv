@@ -303,6 +303,9 @@ class Settings:
     # LIVE trades need an expected value of at least live_min_ev_pct.
     war_room: bool = _env("WAR_ROOM", "on").lower() in ("on", "1", "true", "yes")
     exploration_band_pct: float = _env_float("EXPLORATION_BAND_PCT", 10.0)
+    # Exploration trades (EV inside the band, minimum stake) allowed per hour —
+    # paper AND live. 0 = only trade a positive edge.
+    exploration_per_hour: int = int(_env_float("EXPLORATION_PER_HOUR", 6))
     live_min_ev_pct: float = _env_float("LIVE_MIN_EV_PCT", 0.5)
     war_room_support_pct: float = _env_float("WAR_ROOM_SUPPORT_PCT", 45.0)
     # Every cycle sweeps ALL open markets (no AI); each market with a signal gets

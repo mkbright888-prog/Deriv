@@ -143,12 +143,17 @@ class RuntimeConfig:
                        "with a signal gets its own 40-agent War Room in parallel — up to this "
                        "many (~20 AI calls each). Strongest signals first.",
                   getter=_get(S, "max_war_rooms_per_cycle"), setter=_set(S, "max_war_rooms_per_cycle"))
-        self._add(key="exploration_band_pct", section="War Room", label="Paper exploration band",
+        self._add(key="exploration_band_pct", section="War Room", label="Exploration band",
                   kind="float", unit="% EV", min=0,
-                  help="PAPER only: the room may take contracts whose evidence-adjusted EV is "
-                       "no worse than minus this, at the minimum stake, to learn which "
-                       "contracts its timing actually beats. 0 = never explore.",
+                  help="Paper AND live: the bot may take contracts whose expected value is no "
+                       "worse than minus this, at the minimum stake, to trade and learn while "
+                       "no positive edge exists. These lose a little on average. 0 = never.",
                   getter=_get(S, "exploration_band_pct"), setter=_set(S, "exploration_band_pct"))
+        self._add(key="exploration_per_hour", section="War Room", label="Exploration trades per hour",
+                  kind="int", unit="/hour", min=0,
+                  help="Cap on exploration trades (minimum stake, slightly negative expected "
+                       "value) the fast lane fires per hour. 0 = only trade a positive edge.",
+                  getter=_get(S, "exploration_per_hour"), setter=_set(S, "exploration_per_hour"))
         self._add(key="live_min_ev_pct", section="War Room", label="LIVE minimum edge",
                   kind="float", unit="% EV",
                   help="A signal needs an expected value of at least this per unit staked "

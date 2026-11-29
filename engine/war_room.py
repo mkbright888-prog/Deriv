@@ -553,14 +553,12 @@ class WarRoom:
                     "ev_model": round(ev_model, 4), "ev_eff": round(ev_eff, 4),
                     "evidence_n": n, "evidence_z": round(z, 2), "proven": proven,
                     "mispriced": mispriced, "model_ok": model_ok, "exploration": not proven,
-                    "required_ev": round(min_ev if live or proven else -band, 4),
+                    "required_ev": round(min_ev if proven else -band, 4),
                     "backers": backers.get(c["contract"], [])}
             why = None
-            if live and not proven:
-                why = (f"LIVE needs EV ≥ {min_ev:+.2%}: this is {ev_eff:+.2%}"
-                       + ("" if model_ok or ev_eff < min_ev else
-                          f" (model doesn't fit this index — {n}/{min_n} confirming trades)"))
-            elif not live and not proven and ev_eff < -band:
+            if not proven and not model_ok:
+                why = "pricing model doesn't fit this index — no exploring blind"
+            elif not proven and ev_eff < -band:
                 why = f"EV_eff {ev_eff:+.2%} is outside the {band:.0%} exploration band"
             bonus = 0.0
             for rule in rules:
@@ -619,9 +617,12 @@ class WarRoom:
             "roster speak in character, reply to each other BY HANDLE, challenge weak numbers "
             "and settle on one candidate. " + DESK_RULES +
             " You may only choose a candidate id from the shortlist, or NONE. You cannot change "
-            "any number. Candidates marked exploration=true are PAPER learning trades at the "
-            "minimum stake — that is how the desk builds evidence; pass on them only for a "
-            "concrete reason (a matched lesson, a shock headline, a broken payload). "
+            "any number. Candidates marked exploration=true are learning trades at the minimum "
+            "stake (slightly negative EV) that the account owner has explicitly authorised, in "
+            "paper AND live — that is how the desk trades and builds evidence while no positive "
+            "edge exists. Pick the best of them unless there is a concrete reason not to (a "
+            "matched lesson, a shock headline, a broken payload); being negative-EV is NOT a "
+            "reason — that is known and accepted. "
             "Respond ONLY with the JSON object described."
             + (" REVIEW SESSION: nothing on this market passes the trading policy (every EV is "
                "below the bar), so choice MUST be 'NONE'. Debate why the book is negative here "
@@ -827,6 +828,8 @@ class WarRoom:
         """Shortlist → debate → final proposal (stored on ctx for every later agent)."""
         short, rejected = self.shortlist(ctx)
         sym = ctx.focus_symbol
+        if ctx.extra.get("_wr_board"):       # freshest numbers (incl. evidence) → shared board
+            self.boards[sym] = [{**c, "pip": ctx.pip_decimals.get(sym, 2)} for c in ctx.extra["_wr_board"]]
         review = not short
         if review:
             board = sorted(ctx.extra.get("_wr_board") or [],

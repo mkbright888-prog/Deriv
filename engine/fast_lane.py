@@ -68,6 +68,8 @@ class FastLane:
         self._firing: set = set()
         self._gate_said: Dict[Tuple[str, str], Tuple[str, float, int]] = {}   # de-spam
         self._backoff: Dict[Tuple[str, str], int] = {}      # consecutive stream failures
+        self._explore_times: List[float] = []
+        self._explore_next = 0.0
         self._refusals = 0
         self._refusal_said = 0.0
         self.stream_ok = True                 # False → poll instead of subscribing
@@ -217,7 +219,7 @@ class FastLane:
             bus.emit("price", f"{k[0]} {item['contract']} payout {prev:.3f}x → {ratio:.3f}x · "
                               f"EV {ev:+.2%} (needs ≥ {need:+.2%})", symbol=k[0], ev=round(ev, 4))
         if ev < need:
-            return
+            return          # exploration is decided on the timer, comparing all prices
         # Signal!
         self.stats["signals"] += 1
         ok, why = self._gates(k, item, ratio, ev)
@@ -233,6 +235,39 @@ class FastLane:
                 self._gate_said[k] = (why, last[1], last[2] + 1)
             return
         await self._fire(k, item, ratio, ev, t0)
+
+    async def explore_tick(self) -> None:
+        """Quiet streams (fixed payouts) don't send updates — check on a timer too."""
+        best = max(((k, v) for k, v in self.watch.items() if v.get("live_ev") is not None
+                    and v.get("model_ok") is not False), key=lambda kv: kv[1]["live_ev"], default=None)
+        if best:
+            k, v = best
+            try:
+                await self._maybe_explore(k, v, v["live_ratio"], v["live_ev"], time.perf_counter())
+            except Exception as exc:  # noqa: BLE001
+                log.debug("explore tick failed: %s", exc)
+
+    async def _maybe_explore(self, k, item, ratio: float, ev: float, t0: float) -> None:
+        """Owner-authorised exploration: minimum stake, EV inside the band, capped per hour."""
+        per_hour = int(settings.exploration_per_hour)
+        band = max(0.0, settings.exploration_band_pct) / 100.0
+        if per_hour <= 0 or ev < -band or item.get("model_ok") is False:
+            return
+        now = time.time()
+        self._explore_times = [t for t in self._explore_times if now - t < 3600]
+        if len(self._explore_times) >= per_hour or now < self._explore_next:
+            return
+        # Only the best-priced setup on the board explores (closest to break-even).
+        best = max((v for v in self.watch.values() if v.get("live_ev") is not None
+                    and v.get("model_ok") is not False), key=lambda v: v["live_ev"], default=None)
+        if best is not None and best is not item and best["live_ev"] > ev + 1e-9:
+            return
+        ok, why = self._gates(k, item, ratio, ev)
+        if not ok:
+            return
+        self._explore_times.append(now)
+        self._explore_next = now + 3600.0 / per_hour          # spread them out
+        await self._fire(k, item, ratio, ev, t0, explore=True)
 
     def _gates(self, k, item, ratio: float, ev: float) -> Tuple[bool, str]:
         sym, key = k
@@ -275,9 +310,9 @@ class FastLane:
         stake = min(bal * f, bal * r.max_risk_per_trade_pct / 100.0, r.max_stake)
         return round(stake, 2)
 
-    async def _fire(self, k, item, ratio: float, ev: float, t0: float) -> None:
+    async def _fire(self, k, item, ratio: float, ev: float, t0: float, explore: bool = False) -> None:
         sym, key = k
-        stake = self.stake_for(item["p_eff"], ratio)
+        stake = round(settings.risk.min_stake, 2) if explore else self.stake_for(item["p_eff"], ratio)
         if stake < settings.risk.min_stake:
             self.stats["blocked"] += 1
             bus.emit("gate", f"🛡 {sym} {item['contract']} EV {ev:+.2%} — Kelly stake {stake:.2f} "
@@ -286,16 +321,21 @@ class FastLane:
         self._firing.add(k)
         self._cooldown[k] = time.time() + COOLDOWN_S
         decided_ms = (time.perf_counter() - t0) * 1000
-        bus.emit("signal", f"🎯 SIGNAL {sym} {item['contract']} ({fmt_params(item['params'])}) — live payout "
-                           f"{ratio:.3f}x × p {item['p_eff']:.3f} = EV {ev:+.2%} · all guardrails "
-                           f"passed in {decided_ms:.1f} ms → firing {stake:.2f}", symbol=sym)
+        bus.emit("signal", (f"🧪 EXPLORE {sym} {item['contract']} ({fmt_params(item['params'])}) — "
+                            f"closest to break-even: {ratio:.3f}x × p {item['p_eff']:.3f} = EV {ev:+.2%} · "
+                            f"minimum stake {stake:.2f} (learning trade, "
+                            f"{len(self._explore_times)}/{settings.exploration_per_hour} this hour)")
+                 if explore else
+                 (f"🎯 SIGNAL {sym} {item['contract']} ({fmt_params(item['params'])}) — live payout "
+                  f"{ratio:.3f}x × p {item['p_eff']:.3f} = EV {ev:+.2%} · all guardrails "
+                  f"passed in {decided_ms:.1f} ms → firing {stake:.2f}"), symbol=sym)
         lp = self.loop
         trade = {"symbol": sym, "contract_type": item["contract"], "stake": stake,
                  "currency": lp.state.currency, "overrides": dict(item["params"]),
                  "backers": ["fast_lane"],
                  "war_room": {"key": key, "p_model": item.get("p_model"), "p_eff": item["p_eff"],
                               "ev_model": item.get("ev_model"), "ev_eff": round(ev, 4),
-                              "evidence_n": item.get("evidence_n", 0), "exploration": False,
+                              "evidence_n": item.get("evidence_n", 0), "exploration": explore,
                               "payout_ratio": round(ratio, 4), "lane": "fast"}}
         try:
             pos = await lp.execution.execute(trade)
@@ -321,7 +361,7 @@ class FastLane:
             ctx = MarketContext(timestamp=time.time(), focus_symbol=sym, currency=lp.state.currency)
             ctx.pip_decimals[sym] = item.get("pip", 2)
             res = ConsensusResult(approved=True, direction=item["contract"], trade=trade,
-                                  reasons=[f"fast lane: EV {ev:+.2%} cleared {settings.live_min_ev_pct}%"])
+                                  reasons=[f"fast lane {'exploration' if explore else 'edge'}: EV {ev:+.2%}"])
             try:
                 await lp.evolution.record_open(pos, ctx, res)
             except Exception as exc:  # noqa: BLE001
@@ -333,6 +373,7 @@ class FastLane:
             await asyncio.sleep(PULSE_S)
             if not self.watch:
                 continue
+            await self.explore_tick()
             snap = self.snapshot()
             near = snap["nearest"][:3]
             if near:

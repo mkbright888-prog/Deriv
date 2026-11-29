@@ -255,11 +255,9 @@ class FallacyGuard(VeteranAgent):
                         "why": "VETO: the floor's case says a streak is 'due' but the runs test "
                                "shows independence — gambler's fallacy."}
         if fav.get("exploration"):
-            if settings.trading_mode is TradingMode.LIVE:
-                return {"approve": False, "confidence": 99.0,
-                        "why": "VETO: exploration trades are paper-only; this edge isn't proven."}
+            mode = "LIVE" if settings.trading_mode is TradingMode.LIVE else "PAPER"
             return {"approve": True, "confidence": 60.0,
-                    "why": f"PAPER exploration of {ct}: EV_eff {fav['ev_eff']:+.2%} is inside the "
+                    "why": f"{mode} exploration of {ct}: EV_eff {fav['ev_eff']:+.2%} is inside the "
                            f"band at minimum stake — a learning trade, not a claimed edge."}
         if fav["ev_eff"] <= 0:
             return {"approve": False, "confidence": 95.0,

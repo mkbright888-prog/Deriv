@@ -275,18 +275,28 @@ async def _run():
 
         print("\n== the next cycle learns from that trade ==")
         await loop.run_cycle()
-        sh = loop.war_room.last["shortlist"] or loop.war_room.last["rejected"]
-        traded = next((x for x in sh + loop.war_room.last["rejected"] if x["key"] == t["consensus"]["war_room"]["key"]), None)
+        board = loop.war_room.boards.get("R_100") or []
+        traded = next((x for x in board if x["key"] == t["consensus"]["war_room"]["key"]), None)
         check("evidence n=1 on the traded contract", traded and traded["evidence_n"] == 1,
               str(traded and {k: traded[k] for k in ("key", "p_model", "p_eff", "evidence_n")}))
 
         print("\n== LIVE policy ==")
         object.__setattr__(settings, "trading_mode", TradingMode.LIVE)
+        loopx, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv())
+        loopx.deriv.is_authenticated = True
+        await loopx.run_cycle()
+        px = loopx.execution.open_positions
+        check("LIVE + exploration on: the room takes the best learning trade at minimum stake",
+              len(px) == 1 and px[0].stake == round(settings.risk.min_stake, 2),
+              f"{[(p.contract_type, p.stake) for p in px]} — {loopx.state.last_action[:80]}")
+        band_saved = settings.exploration_band_pct
+        object.__setattr__(settings, "exploration_band_pct", 0.0)
         loop2, _ = await make_room(Path(tempfile.mkdtemp()), Router(), Deriv())
         loop2.deriv.is_authenticated = True
         await loop2.run_cycle()
+        object.__setattr__(settings, "exploration_band_pct", band_saved)
         sw2 = loop2.war_room.sweep_state
-        check("LIVE + fair (negative-EV) book → no signal, no trade",
+        check("LIVE + exploration OFF + fair book → no signal, no trade",
               not any(r.get("signal") for r in sw2["rows"]) and not loop2.execution.open_positions,
               loop2.state.last_action[:120])
         rev = next(iter(loop2.war_room.sessions.values()), {})

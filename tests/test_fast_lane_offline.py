@@ -76,8 +76,9 @@ async def settle():
 
 
 async def _run():
-    saved = (settings.trading_mode, settings.allowed_contracts)
+    saved = (settings.trading_mode, settings.allowed_contracts, settings.exploration_per_hour)
     object.__setattr__(settings, "trading_mode", TradingMode.PAPER)
+    object.__setattr__(settings, "exploration_per_hour", 0)     # edge-only first
     try:
         print("== event bus ==")
         n0 = bus.seq
@@ -199,7 +200,55 @@ async def _run():
     finally:
         object.__setattr__(settings, "trading_mode", saved[0])
         object.__setattr__(settings, "allowed_contracts", saved[1])
+        object.__setattr__(settings, "exploration_per_hour", saved[2])
+    await _exploration()
     print("\n✅ FAST LANE TEST PASSED")
+
+
+async def _exploration():
+    print("\n== exploration in LIVE (owner-authorised) ==")
+    saved = (settings.trading_mode, settings.exploration_per_hour, settings.exploration_band_pct)
+    object.__setattr__(settings, "trading_mode", TradingMode.LIVE)
+    object.__setattr__(settings, "exploration_per_hour", 2)
+    object.__setattr__(settings, "exploration_band_pct", 10.0)
+    try:
+        deriv = StreamDeriv()
+        deriv.is_authenticated = True
+        loop = TradingLoop(deriv, Router(), swarm=build_full_swarm(Router()))
+        loop.state.balance, loop.state.running = 1000.0, True
+        fl = FastLane(loop)
+        fl.update_watchlist({"R_50": [cand("DIGITEVEN", "DIGITEVEN", 0.5, -0.025),
+                                      cand("DIGITODD", "DIGITODD", 0.5, -0.03)],
+                             "CRASH600": [cand("PUT", "PUT:5m", 0.5, 0.35, family="options", model_ok=False,
+                                               params={"duration": 5, "duration_unit": "m"})]})
+        await settle()
+        await deriv.push("CRASH600", "PUT", 2.7)
+        await deriv.push("R_50", "DIGITODD", 1.94)
+        await deriv.push("R_50", "DIGITEVEN", 1.95)
+        await settle()
+        await fl.explore_tick()
+        await settle()
+        pos = loop.execution.open_positions
+        check("LIVE exploration fires on the setup closest to break-even (DIGITEVEN −2.5%)",
+              len(pos) == 1 and pos[0].contract_type == "DIGITEVEN" and pos[0].symbol == "R_50",
+              str([(p.symbol, p.contract_type) for p in pos]))
+        check("…at the minimum stake", pos and pos[0].stake == round(settings.risk.min_stake, 2),
+              str(pos and pos[0].stake))
+        check("never explores an index where the maths doesn't fit (CRASH600 '+35%')",
+              not any(p.symbol == "CRASH600" for p in pos))
+        for _ in range(5):
+            fl._explore_next = 0            # skip spacing to test the hourly cap
+            fl._cooldown.clear()
+            for p in list(loop.execution.open_positions):
+                loop.execution.positions.pop(p.contract_id, None)
+            await fl.explore_tick()
+            await settle()
+        check("hourly cap respected (2 per hour)", fl.stats["fires"] == 2, f"{fl.stats['fires']} fires")
+        await fl.stop()
+    finally:
+        object.__setattr__(settings, "trading_mode", saved[0])
+        object.__setattr__(settings, "exploration_per_hour", saved[1])
+        object.__setattr__(settings, "exploration_band_pct", saved[2])
 
 
 def test_fast_lane_offline():
