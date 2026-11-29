@@ -728,8 +728,8 @@ class DerivClient:
 
     # Self-pacing for price quotes (Deriv rate-limits `proposal`): additive
     # increase on success, halve on a RateLimit error.
-    QUOTE_RATE_MIN, QUOTE_RATE_MAX = 0.3, 8.0
-    _quote_rate: float = 2.0
+    QUOTE_RATE_MIN, QUOTE_RATE_MAX = 0.5, 8.0
+    _quote_rate: float = 1.0
     _quote_next: float = 0.0
     _ratelimit_logged: float = 0.0
 
@@ -767,12 +767,12 @@ class DerivClient:
                     await self._quote_slot()
                     try:
                         prop = await self.proposal(payload)
-                        self._quote_rate = min(self.QUOTE_RATE_MAX, self._quote_rate + 0.05)
+                        self._quote_rate = min(self.QUOTE_RATE_MAX, self._quote_rate + 0.1)
                         break
                     except DerivError as exc:
                         if exc.code == "RateLimit" and attempt < 2:
                             # Deriv says slow down: halve our pace, wait, retry.
-                            self._quote_rate = max(self.QUOTE_RATE_MIN, self._quote_rate / 2)
+                            self._quote_rate = max(self.QUOTE_RATE_MIN, self._quote_rate * 0.7)
                             await asyncio.sleep(4.0 * (attempt + 1))
                             continue
                         return {**row, "ok": False, "error": str(exc)[:160],

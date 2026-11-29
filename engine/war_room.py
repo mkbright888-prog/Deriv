@@ -58,11 +58,12 @@ DIGIT_TYPES = {"DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER", "DIGITMATCH",
 COMPACT_BARRIERS = {"DIGITOVER": (1, 4, 7), "DIGITUNDER": (2, 5, 8)}
 SWEEP_HORIZONS_SYN = [(5, "t"), (1, "m")]
 SWEEP_HORIZONS_REAL = [(5, "m"), (15, "m"), (1, "h")]
-SWEEP_SYMBOLS_AT_ONCE = 6
+SWEEP_SYMBOLS_AT_ONCE = 3      # whole markets finish sooner under the shared quote pace
 PRICEABLE = DIGIT_TYPES | {"CALL", "PUT", "HIGHER", "LOWER", "ONETOUCH", "NOTOUCH", "EXPIRYRANGE",
                            "EXPIRYMISS", "RANGE", "UPORDOWN", "RUNHIGH", "RUNLOW", "ASIANU",
                            "ASIAND", "RESETCALL", "RESETPUT", "TICKHIGH", "TICKLOW"}
 SWEEP_TIMEOUT_S = 300
+QUOTE_BATCH = 5
 QUOTE_TTL_S = 3 * 3600      # payouts barely move — reuse a price 3 h (Deriv rate-limits quotes)
 UP = {"CALL", "HIGHER", "ONETOUCH", "RUNHIGH", "ASIANU", "RESETCALL", "TICKHIGH",
       "MULTUP", "TURBOSLONG", "VANILLALONGCALL", "DIGITOVER", "DIGITEVEN"}
@@ -398,13 +399,19 @@ class WarRoom:
         if stale:
             async with self._probe_sem:
                 try:
-                    rows = await self.deriv.quote_many(
-                        sym, [{"contract_type": c["contract"], "params": c["params"]} for c in stale],
-                        stake=1.0, concurrency=4)
-                    for c, r in zip(stale, rows):
-                        if r.get("ok") and r.get("payout_ratio"):
-                            payouts[c["key"]] = r
-                            self._quotes[(sym, c["key"])] = (time.time(), r)
+                    rows = []
+                    # Small batches, saved as they arrive: if the sweep's time runs
+                    # out, the prices already collected are kept for the next sweep.
+                    for i in range(0, len(stale), QUOTE_BATCH):
+                        batch = stale[i:i + QUOTE_BATCH]
+                        got = await self.deriv.quote_many(
+                            sym, [{"contract_type": c["contract"], "params": c["params"]} for c in batch],
+                            stake=1.0, concurrency=4)
+                        for c, r in zip(batch, got):
+                            if r.get("ok") and r.get("payout_ratio"):
+                                payouts[c["key"]] = r
+                                self._quotes[(sym, c["key"])] = (time.time(), r)
+                        rows.extend(got)
                     errs = [str(r.get("error")) for r in rows if not r.get("ok") and r.get("error")
                             and not r.get("rate_limited")]
                     info["rate_limited"] = sum(1 for r in rows if r.get("rate_limited"))
